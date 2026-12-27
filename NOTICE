@@ -21,8 +21,8 @@ under the GNU General Public License v3.0:
 <https://github.com/maxton/LibOrbisPkg>.
 
   * General-purpose utilities in src/LibProsperoPkg/Util/: Crypto.cs,
-    Keys.cs, MemoryMapped.cs, OffsetStream.cs, StreamExtensions.cs,
-    SubStream.cs, WriterBase.cs and XtsBlockTransform.cs.
+    Keys.cs, MemoryMapped.cs, StreamExtensions.cs and
+    XtsBlockTransform.cs.
 
   * The PFS filesystem model, builder and reader in src/LibProsperoPkg/PFS/:
     ProsperoPfsStructs.cs, ProsperoPfsBuilder.cs, ProsperoPfsReader.cs,

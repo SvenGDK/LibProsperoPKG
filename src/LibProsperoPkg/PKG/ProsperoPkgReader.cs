@@ -1,209 +1,219 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// reader for the PS5 outer PKG container. Parses the big-endian header
-// and the 0x20-byte entry-meta table, resolving each entry's name from the name table.
-// This is the structured, reusable parser a creator validates its own output against.
-
+// Reads the headers of a package and the table of its container.
+#nullable enable
+using LibProsperoPkg.PFS;
+using LibProsperoPkg.Util;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace LibProsperoPkg.PKG;
 
-/// <summary>Reads the outer container of a PS5 PKG file.</summary>
+/// <summary>Reads the headers of a package.</summary>
 public static class ProsperoPkgReader
 {
-    /// <summary>
-    /// Detects the package type from its 4-byte magic (and, for finalized images, the signed byte).
-    /// Returns <see langword="null"/> when the file is not a recognisable PS5 PKG.
-    /// </summary>
+    /// <summary>The kind of a package, or null when the file is not a PS5 package.</summary>
     public static ProsperoPkgType? DetectType(string path)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return DetectType(fs);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return DetectType(file);
     }
 
-    /// <summary>Detects the package type from an open stream positioned anywhere (it is rewound).</summary>
+    /// <inheritdoc cref="DetectType(string)"/>
+    /// <param name="stream">The package. It is read from its beginning.</param>
     public static ProsperoPkgType? DetectType(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        if (stream.Length < 6) return null;
-
         stream.Position = 0;
-        Span<byte> magic = stackalloc byte[4];
-        if (stream.Read(magic) != 4) return null;
-
-        if (magic.SequenceEqual(ProsperoPkgLayout.CntMagic))
+        byte[] head = stream.ReadBytes(ProsperoPkgLayout.FihSignedByteOffset + 1);
+        if (head.Length <= ProsperoPkgLayout.FihSignedByteOffset)
+            return null;
+        if (head.AsSpan().StartsWith(ProsperoPkgLayout.CntMagic))
             return ProsperoPkgType.Meta;
-
-        if (magic.SequenceEqual(ProsperoPkgLayout.FihMagic))
+        return !head.AsSpan().StartsWith(ProsperoPkgLayout.FihMagic) ? null : head[ProsperoPkgLayout.FihSignedByteOffset] switch
         {
-            stream.Position = 5;
-            int signedByte = stream.ReadByte();
-            return signedByte switch
-            {
-                0x80 => ProsperoPkgType.FullRetail,
-                0x00 => ProsperoPkgType.FullDebug,
-                _ => null,
-            };
-        }
-
-        return null;
+            0x80 => ProsperoPkgType.FullRetail,
+            0x00 => ProsperoPkgType.FullDebug,
+            _ => null,
+        };
     }
 
-    /// <summary>
-    /// Reads and parses the outer container. For metadata (CNT) packages the full header and
-    /// entry table are returned; for finalized (FIH) images only the type is populated.
-    /// </summary>
-    /// <exception cref="InvalidDataException">The file is not a recognisable PS5 PKG.</exception>
+    /// <summary>Reads the headers and the table of the container. The data of the entries is not read.</summary>
+    /// <exception cref="InvalidDataException">The file is not a PS5 package, or its headers are damaged.</exception>
     public static ProsperoPkg Read(string path)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Read(fs);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Read(file);
     }
 
     /// <inheritdoc cref="Read(string)"/>
+    /// <param name="stream">The package.</param>
     public static ProsperoPkg Read(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
+        ProsperoPkgType type = DetectType(stream) ?? throw new InvalidDataException("This is not a PS5 package.");
+        ProsperoFihHeader? first = type == ProsperoPkgType.Meta ? null : ReadFihHeader(stream);
+        bool hasPlainImage = first is not null && ReadHasPlainImage(stream);
 
-        var type = DetectType(stream)
-            ?? throw new InvalidDataException("Not a recognisable PS5 PKG (unknown magic).");
-
-        if (type == ProsperoPkgType.Meta)
-        {
-            var cntHeader = ReadHeader(stream, 0);
-            var cntEntries = ReadEntryTable(stream, cntHeader, 0);
-            ResolveNames(stream, cntEntries, 0);
-            return new ProsperoPkg { Type = type, Header = cntHeader, Entries = cntEntries };
-        }
-
-        // Finalized image (FIH): parse the little-endian header, then the embedded CNT container.
-        var fih = ReadFihHeader(stream);
-        long cntBase = (long)fih.EmbeddedCntOffset;
-        if (cntBase <= 0 || cntBase + ProsperoPkgLayout.HeaderSize > stream.Length)
-            return new ProsperoPkg { Type = type, Fih = fih };
-
-        var header = ReadHeader(stream, cntBase);
-        var entries = ReadEntryTable(stream, header, cntBase);
-        ResolveNames(stream, entries, cntBase);
-        return new ProsperoPkg { Type = type, Fih = fih, Header = header, Entries = entries };
+        // The container is at the start of the file, or behind the image of a complete package.
+        long container = (long)(first?.EmbeddedCntOffset ?? 0);
+        if (first is not null && (container <= 0 || container > stream.Length - ProsperoPkgLayout.HeaderSize))
+            return new ProsperoPkg { Type = type, Fih = first, HasPlainImage = hasPlainImage, Length = stream.Length };
+        ProsperoPkgHeader header = ReadHeader(stream, container);
+        List<ProsperoPkgEntry> entries = ReadEntryTable(stream, header, container);
+        ResolveNames(stream, entries, container);
+        return new ProsperoPkg { Type = type, Fih = first, Header = header, Entries = entries, HasPlainImage = hasPlainImage, Length = stream.Length };
     }
 
-    private static ProsperoFihHeader ReadFihHeader(Stream stream)
+    /// <summary>Reads an entry of the container.</summary>
+    /// <param name="stream">The package.</param>
+    /// <param name="package">What <see cref="Read(Stream)"/> found in it.</param>
+    /// <param name="entry">One of its entries.</param>
+    /// <param name="passcode">The passcode for an encrypted entry.</param>
+    /// <param name="contentId">The content ID when the package has none.</param>
+    /// <returns>The data, or null when the entry is encrypted and the passcode is missing or wrong.</returns>
+    /// <exception cref="InvalidDataException">The package is not complete.</exception>
+    public static byte[]? ReadEntry(Stream stream, ProsperoPkg package, ProsperoPkgEntry entry, string? passcode = null, string? contentId = null)
     {
-        byte[] buffer = new byte[0x100];
-        stream.Position = 0;
-        ReadExactly(stream, buffer, 0, buffer.Length);
-        var span = buffer.AsSpan();
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(package);
+        ArgumentNullException.ThrowIfNull(entry);
+        long container = package.ContainerOffset;
+        contentId ??= package.Header?.ContentId;
+        if (!entry.Encrypted)
+            return ReadPart(stream, container + entry.DataOffset, entry.DataSize);
+        if (passcode is not { Length: 32 } || contentId is not { Length: 36 } || !IsPasscode(stream, package, container, contentId, passcode))
+            return null;
+
+        // Encrypted data is always a multiple of 16 bytes.
+        byte[] data = ReadPart(stream, container + entry.DataOffset, (entry.DataSize + 15L) & ~15L);
+        return Crypto.CryptEntry(data, RowOf(entry), entry.KeyIndex, contentId, passcode, encrypt: false)[..(int)entry.DataSize];
+    }
+
+    /// <summary>
+    /// Checks the passcode. The image of a fake-signed package can be read without it, so a wrong one would only be
+    /// noticed in the content of the encrypted files. The container has a digest for each of its seven keys.
+    /// </summary>
+    private static bool IsPasscode(Stream stream, ProsperoPkg package, long container, string contentId, string passcode)
+    {
+        const int Index = 3, DigestSize = 32;
+        if (package.Entries.FirstOrDefault(e => e.Id == ProsperoEntryId.EntryKeys) is not { DataSize: >= (Index + 2) * DigestSize } keys)
+            return false;
+        byte[] derived = Crypto.ComputeKeys(contentId, passcode, Index, useSha3: true);
+        return ReadPart(stream, container + keys.DataOffset + ((Index + 1) * DigestSize), DigestSize).AsSpan().SequenceEqual(Crypto.Sha3_256(derived).Xor(derived));
+    }
+
+    /// <summary>The 32 bytes of an entry in the table of the container.</summary>
+    private static byte[] RowOf(ProsperoPkgEntry entry) => new ProsperoCntMetaEntry
+    {
+        id = (ProsperoCntEntryId)entry.RawId,
+        NameTableOffset = entry.NameTableOffset,
+        Flags1 = entry.Flags1,
+        Flags2 = entry.Flags2,
+        DataOffset = entry.DataOffset,
+        DataSize = entry.DataSize,
+    }.GetBytes();
+
+    /// <summary>The header of the container with all of its hashes, up to its signature.</summary>
+    /// <exception cref="InvalidDataException">The package has no container, or it is not complete.</exception>
+    internal static byte[] ReadContainerHeader(Stream stream, ProsperoPkg package)
+        => package.Header is null ? throw new InvalidDataException("The container of the package cannot be read.")
+            : ReadPart(stream, package.ContainerOffset, ProsperoImageDigests.PackageDigestOffset + ProsperoImageDigests.DigestSize);
+
+    internal static ProsperoFihHeader ReadFihHeader(Stream stream)
+    {
+        ReadOnlySpan<byte> data = ReadPart(stream, 0, 0x100);
         return new ProsperoFihHeader
         {
-            SignedByte = buffer[ProsperoPkgLayout.FihSignedByteOffset],
-            FormatVersion = BinaryPrimitives.ReadUInt16LittleEndian(span[ProsperoPkgLayout.FihFormatVersionField..]),
-            PfsImageOffset = BinaryPrimitives.ReadUInt64LittleEndian(span[ProsperoPkgLayout.FihPfsImageOffsetField..]),
-            PfsImageSize = BinaryPrimitives.ReadUInt64LittleEndian(span[ProsperoPkgLayout.FihPfsImageSizeField..]),
-            EmbeddedCntOffset = BinaryPrimitives.ReadUInt64LittleEndian(span[ProsperoPkgLayout.FihEmbeddedCntOffsetField..]),
+            SignedByte = data[ProsperoPkgLayout.FihSignedByteOffset],
+            FormatVersion = BinaryPrimitives.ReadUInt16LittleEndian(data[ProsperoPkgLayout.FihFormatVersionField..]),
+            PfsImageOffset = BinaryPrimitives.ReadUInt64LittleEndian(data[ProsperoPkgLayout.FihPfsImageOffsetField..]),
+            PfsImageSize = BinaryPrimitives.ReadUInt64LittleEndian(data[ProsperoPkgLayout.FihPfsImageSizeField..]),
+            SuperblockOffset = BinaryPrimitives.ReadUInt64LittleEndian(data[ProsperoPkgLayout.FihSuperblockOffsetField..]),
+            EmbeddedCntOffset = BinaryPrimitives.ReadUInt64LittleEndian(data[ProsperoPkgLayout.FihEmbeddedCntOffsetField..]),
         };
     }
 
-    private static ProsperoPkgHeader ReadHeader(Stream stream, long baseOffset)
+    /// <summary>The superblock of the image has a mark in the place of the seed.</summary>
+    private static bool ReadHasPlainImage(Stream stream)
     {
-        byte[] buffer = new byte[ProsperoPkgLayout.HeaderSize];
-        stream.Position = baseOffset;
-        ReadExactly(stream, buffer, 0, buffer.Length);
-        var span = buffer.AsSpan();
+        long place = (long)ReadFihHeader(stream).SuperblockOffset + ProsperoPkgLayout.SuperblockSeedField;
+        int size = ProsperoPfsKeys.PlainImageSeed.Length;
+        return place > 0 && place <= stream.Length - size && ProsperoPfsKeys.IsPlainImage(ReadPart(stream, place, size));
+    }
 
+    private static ProsperoPkgHeader ReadHeader(Stream stream, long container)
+    {
+        byte[] data = ReadPart(stream, container, ProsperoPkgLayout.HeaderSize);
         return new ProsperoPkgHeader
         {
-            Magic = buffer[..4],
-            Flags = BinaryPrimitives.ReadUInt32BigEndian(span[0x04..]),
-            EntryCount = BinaryPrimitives.ReadUInt32BigEndian(span[0x10..]),
-            ScEntryCount = BinaryPrimitives.ReadUInt16BigEndian(span[0x14..]),
-            EntryTableOffset = BinaryPrimitives.ReadUInt32BigEndian(span[0x18..]),
-            BodyOffset = BinaryPrimitives.ReadUInt64BigEndian(span[0x20..]),
-            BodySize = BinaryPrimitives.ReadUInt64BigEndian(span[0x28..]),
-            ContentId = ReadNulTrimmedAscii(span.Slice(0x40, ProsperoPkgLayout.ContentIdSize)),
-            DrmType = BinaryPrimitives.ReadUInt32BigEndian(span[0x70..]),
-            ContentType = BinaryPrimitives.ReadUInt32BigEndian(span[0x74..]),
-            ContentFlags = BinaryPrimitives.ReadUInt32BigEndian(span[0x78..]),
+            Magic = data[..4],
+            Flags = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(0x04)),
+            EntryCount = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(0x10)),
+            ScEntryCount = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(0x14)),
+            EntryTableOffset = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(0x18)),
+            BodyOffset = BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(0x20)),
+            BodySize = BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(0x28)),
+            ContentId = Encoding.ASCII.GetString(data, 0x40, ProsperoPkgLayout.ContentIdSize).Split('\0')[0],
+            DrmType = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(0x70)),
+            ContentType = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(0x74)),
+            ContentFlags = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(0x78)),
         };
     }
 
-    private static List<ProsperoPkgEntry> ReadEntryTable(Stream stream, ProsperoPkgHeader header, long baseOffset)
+    private static List<ProsperoPkgEntry> ReadEntryTable(Stream stream, ProsperoPkgHeader header, long container)
     {
-        // Guard against malformed headers claiming an absurd number of entries.
-        long maxEntries = (stream.Length - (baseOffset + header.EntryTableOffset)) / ProsperoPkgLayout.EntryMetaSize;
-        if (header.EntryCount > maxEntries || header.EntryCount > 0x10000)
-            throw new InvalidDataException("PS5 PKG entry table is malformed (entry count out of range).");
+        const int MostEntries = 0x10000, RowSize = ProsperoPkgLayout.EntryMetaSize;
+        if (header.EntryCount > MostEntries)
+            throw new InvalidDataException("The container of the package is damaged. It has too many entries.");
 
-        var entries = new List<ProsperoPkgEntry>((int)header.EntryCount);
-        byte[] record = new byte[ProsperoPkgLayout.EntryMetaSize];
-        stream.Position = baseOffset + header.EntryTableOffset;
-
-        for (uint i = 0; i < header.EntryCount; i++)
+        ReadOnlySpan<byte> table = ReadPart(stream, container + header.EntryTableOffset, header.EntryCount * RowSize);
+        var entries = new List<ProsperoPkgEntry>();
+        for (; table.Length > 0; table = table[RowSize..])
         {
-            ReadExactly(stream, record, 0, record.Length);
-            var span = record.AsSpan();
-            uint rawId = BinaryPrimitives.ReadUInt32BigEndian(span);
+            var id = (ProsperoEntryId)BinaryPrimitives.ReadUInt32BigEndian(table);
             entries.Add(new ProsperoPkgEntry
             {
-                RawId = rawId,
-                Id = Enum.IsDefined(typeof(ProsperoEntryId), rawId) ? (ProsperoEntryId)rawId : ProsperoEntryId.Unknown,
-                NameTableOffset = BinaryPrimitives.ReadUInt32BigEndian(span[0x04..]),
-                Flags1 = BinaryPrimitives.ReadUInt32BigEndian(span[0x08..]),
-                Flags2 = BinaryPrimitives.ReadUInt32BigEndian(span[0x0C..]),
-                DataOffset = BinaryPrimitives.ReadUInt32BigEndian(span[0x10..]),
-                DataSize = BinaryPrimitives.ReadUInt32BigEndian(span[0x14..]),
+                RawId = (uint)id,
+                Id = Enum.IsDefined(id) ? id : ProsperoEntryId.Unknown,
+                NameTableOffset = BinaryPrimitives.ReadUInt32BigEndian(table[0x04..]),
+                Flags1 = BinaryPrimitives.ReadUInt32BigEndian(table[0x08..]),
+                Flags2 = BinaryPrimitives.ReadUInt32BigEndian(table[0x0C..]),
+                DataOffset = BinaryPrimitives.ReadUInt32BigEndian(table[0x10..]),
+                DataSize = BinaryPrimitives.ReadUInt32BigEndian(table[0x14..]),
             });
         }
-
         return entries;
     }
 
-    private static void ResolveNames(Stream stream, List<ProsperoPkgEntry> entries, long baseOffset)
+    /// <summary>The names are in an entry of their own. Each one ends with a zero byte.</summary>
+    private static void ResolveNames(Stream stream, List<ProsperoPkgEntry> entries, long container)
     {
-        // The name table is the data of the ENTRY_NAMES entry (id 0x0200): a block of
-        // NUL-terminated strings indexed by each entry's NameTableOffset.
-        ProsperoPkgEntry? nameTable = null;
-        foreach (var e in entries)
+        if (entries.Find(entry => entry.Id == ProsperoEntryId.EntryNames) is not { } list)
+            return;
+        ReadOnlySpan<byte> names = ReadPart(stream, container + list.DataOffset, list.DataSize);
+        foreach (ProsperoPkgEntry entry in entries.Where(entry => entry.NameTableOffset > 0))
         {
-            if (e.Id == ProsperoEntryId.EntryNames) { nameTable = e; break; }
-        }
-        if (nameTable is null || nameTable.DataSize == 0) return;
-
-        byte[] names = new byte[nameTable.DataSize];
-        stream.Position = baseOffset + nameTable.DataOffset;
-        ReadExactly(stream, names, 0, names.Length);
-
-        foreach (var e in entries)
-        {
-            if (e.NameTableOffset == 0 || e.NameTableOffset >= names.Length) continue;
-            int start = (int)e.NameTableOffset;
-            int end = start;
-            while (end < names.Length && names[end] != 0) end++;
-            e.Name = Encoding.ASCII.GetString(names, start, end - start);
+            if (entry.NameTableOffset >= names.Length)
+                continue;
+            ReadOnlySpan<byte> name = names[(int)entry.NameTableOffset..];
+            int end = name.IndexOf((byte)0);
+            entry.Name = Encoding.ASCII.GetString(end < 0 ? name : name[..end]);
         }
     }
 
-    private static string ReadNulTrimmedAscii(ReadOnlySpan<byte> span)
+    internal static byte[] ReadPart(Stream stream, long place, long size)
     {
-        int len = span.IndexOf((byte)0);
-        if (len < 0) len = span.Length;
-        return Encoding.ASCII.GetString(span[..len]);
-    }
-
-    private static void ReadExactly(Stream stream, byte[] buffer, int offset, int count)
-    {
-        int total = 0;
-        while (total < count)
-        {
-            int read = stream.Read(buffer, offset + total, count - total);
-            if (read == 0)
-                throw new InvalidDataException("Unexpected end of PS5 PKG while reading container (file is truncated).");
-            total += read;
-        }
+        if (place < 0 || place > stream.Length || size > Math.Min(stream.Length - place, Array.MaxLength))
+            throw new InvalidDataException("The package is damaged or not complete.");
+        byte[] data = new byte[size];
+        stream.Position = place;
+        stream.ReadExactly(data);
+        return data;
     }
 }

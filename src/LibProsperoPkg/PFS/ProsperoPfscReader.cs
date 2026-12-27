@@ -1,8 +1,8 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PFS image structures, builder and reader primitives.
-#nullable disable
+// Reads a PFSC container with zlib blocks. The ones with Kraken blocks are in ProsperoCompressedPfsFile.
+#nullable enable
 using LibProsperoPkg.Util;
 using System;
 using System.IO;
@@ -12,158 +12,129 @@ using System.Runtime.InteropServices;
 
 namespace LibProsperoPkg.PFS;
 
-/// <summary>
-/// This wraps a Memory mapped file view of a PFSC file so that you can access it
-/// as though it were uncompressed.
-/// </summary>
+/// <summary>Gives access to the unpacked data of a container. Several threads can use it at the same time.</summary>
 public class ProsperoPfscReader : IMemoryReader
 {
+    /// <summary>The first four bytes, "PFSC".</summary>
     public const int Magic = 0x43534650;
-    private IMemoryAccessor _accessor;
-    private PFSCHdr hdr;
-    private long[] sectorMap;
 
-    /// <summary>
-    /// Creates a PFSCReader
-    /// </summary>
-    /// <param name="va">An IMemoryAccessor containing the PFSC file</param>
-    /// <exception cref="ArgumentException">Thrown when the accessor is not a view of a PFSC file.</exception>
+    private readonly IMemoryAccessor _container;
+    private readonly Header _header;
+
+    /// <summary>The place of each block, and the end of the last one.</summary>
+    private readonly long[] _places;
+
+    /// <summary>Opens a container.</summary>
+    /// <param name="va">The container.</param>
+    /// <exception cref="ArgumentException">The data is not a container.</exception>
     public ProsperoPfscReader(IMemoryAccessor va)
     {
-        _accessor = va;
-        _accessor.Read(0, out hdr);
-        if (hdr.Magic != Magic)
-            throw new ArgumentException("Not a PFSC file: missing PFSC magic");
-        if (hdr.Unk4 != 0)
-            throw new ArgumentException($"Not a PFSC file: unknown data at 0x4 (expected 0, got {hdr.Unk4})");
-        if (hdr.BlockSz != (int)hdr.BlockSz2)
-            throw new ArgumentException("Not a PFSC file: block size mismatch");
+        _container = va;
+        _container.Read(0, out _header);
+        if (_header.Magic != Magic)
+            throw new ArgumentException("This is not a PFSC container.");
+        if (_header.Version != 0)
+            throw new ArgumentException($"The PFSC container has the version {_header.Version}. Its blocks are not packed with zlib.");
+        // The list of the places is between the header and the first block.
+        if (_header.BlockSize <= 0 || _header.BlockSize != _header.BlockSize2 || _header.DataLength < 0 || _header.PlacesStart < 0
+            || _header.DataLength / _header.BlockSize >= (_header.DataStart - _header.PlacesStart) / sizeof(long))
+            throw new ArgumentException("The header of the PFSC container is damaged.");
 
-        var num_blocks = (int)(hdr.DataLength / hdr.BlockSz2);
-        sectorMap = new long[num_blocks + 1];
-        _accessor.ReadArray(hdr.BlockOffsets, sectorMap, 0, num_blocks + 1);
+        _places = new long[(_header.DataLength / _header.BlockSize) + 1];
+        _container.ReadArray(_header.PlacesStart, _places, 0, _places.Length);
     }
 
-    /// <summary>
-    /// Creates a PFSCReader
-    /// </summary>
-    /// <param name="va">A ViewAccessor containing the PFSC file</param>
-    /// <exception cref="ArgumentException">Thrown when the accessor is not a view of a PFSC file.</exception>
-    public ProsperoPfscReader(MemoryMappedViewAccessor va) : this(new MemoryMappedViewAccessor_(va))
-    { }
+    /// <inheritdoc cref="ProsperoPfscReader(IMemoryAccessor)"/>
+    public ProsperoPfscReader(MemoryMappedViewAccessor va) : this(new MemoryMappedViewAccessor_(va)) { }
 
-    public ProsperoPfscReader(IMemoryReader r) : this(new MemoryAccessor(r))
-    { }
+    /// <inheritdoc cref="ProsperoPfscReader(IMemoryAccessor)"/>
+    /// <param name="r">The container.</param>
+    public ProsperoPfscReader(IMemoryReader r) : this(new MemoryAccessor(r)) { }
 
-    public int SectorSize => hdr.BlockSz;
+    /// <summary>The size of an unpacked block.</summary>
+    public int SectorSize => _header.BlockSize;
 
-    /// <summary>The logical (decompressed) length in bytes represented by this PFSC image.</summary>
-    public long DataLength => hdr.DataLength;
+    /// <summary>The size of the unpacked data.</summary>
+    public long DataLength => _header.DataLength;
 
-    /// <summary>
-    /// Reads the sector at the given index into the given byte array.
-    /// </summary>
-    /// <param name="idx">sector index (multiply by SectorSize to get the byte offset)</param>
-    /// <param name="output">byte array where sector will be written</param>
+    /// <summary>Unpacks a block.</summary>
+    /// <param name="idx">Number of the block.</param>
+    /// <param name="output">Gets the data.</param>
+    /// <exception cref="InvalidDataException">The block is damaged.</exception>
     public void ReadSector(int idx, byte[] output)
     {
-        if (idx < 0 || idx >= sectorMap.Length - 1)
-            throw new ArgumentException("Invalid index", nameof(idx));
+        if (idx < 0 || idx >= _places.Length - 1)
+            throw new ArgumentOutOfRangeException(nameof(idx), idx, "The container has no block with this number.");
 
-        var sectorOffset = sectorMap[idx];
-        var sectorSize = sectorMap[idx + 1] - sectorOffset;
-
-        if (sectorSize == hdr.BlockSz2)
+        const int ZlibHeaderSize = 2;
+        long place = _places[idx], size = _places[idx + 1] - place;
+        if (size == _header.BlockSize)
         {
-            // fast case: uncompressed sector
-            _accessor.Read(sectorOffset, output, 0, hdr.BlockSz);
+            _container.Read(place, output, 0, _header.BlockSize);
         }
-        else if (sectorSize > hdr.BlockSz2)
+        else if (size > _header.BlockSize)
         {
-            Array.Clear(output, 0, hdr.BlockSz);
+            // A block without data.
+            output.AsSpan(0, _header.BlockSize).Clear();
+        }
+        else if (size < ZlibHeaderSize)
+        {
+            throw new InvalidDataException($"The block {idx} of the PFSC container is damaged.");
         }
         else
         {
-            // slow case: compressed sector
-            var sectorBuf = new byte[(int)sectorSize - 2];
-            _accessor.Read(sectorOffset + 2, sectorBuf, 0, (int)sectorSize - 2);
-            using (var bufStream = new MemoryStream(sectorBuf))
-            using (var ds = new DeflateStream(bufStream, CompressionMode.Decompress))
-            {
-                ds.ReadExactly(output, 0, hdr.BlockSz);
-            }
+            byte[] packed = new byte[size - ZlibHeaderSize];
+            _container.Read(place + ZlibHeaderSize, packed, 0, packed.Length);
+            using var stream = new DeflateStream(new MemoryStream(packed), CompressionMode.Decompress);
+            stream.ReadExactly(output, 0, _header.BlockSize);
         }
     }
 
-    private void Read(long src, long count, Action<byte[], int, int> Write)
+    /// <summary>Copies a part of the unpacked data into a stream.</summary>
+    /// <param name="src">Place in the unpacked data.</param>
+    /// <param name="count">Number of bytes.</param>
+    /// <param name="dest">Gets the data.</param>
+    public void Read(long src, long count, Stream dest) => Read(src, count, (data, start, length) => dest.Write(data, start, length));
+
+    /// <summary>Copies a part of the unpacked data.</summary>
+    /// <param name="src">Place in the unpacked data.</param>
+    /// <param name="buffer">Gets the data.</param>
+    /// <param name="offset">Place in <paramref name="buffer"/>.</param>
+    /// <param name="count">Number of bytes.</param>
+    public void Read(long src, byte[] buffer, int offset, int count) => Read(src, count, (data, start, length) =>
     {
-        if (src + count > hdr.DataLength)
-            throw new ArgumentException("Attempt to read beyond end of file");
-        if (count <= 0)
-            return; // nothing to read; avoid an out-of-range sector fetch at end-of-image
-        var sectorSize = hdr.BlockSz;
-        var sectorBuffer = new byte[sectorSize];
-        var currentSector = (int)(src / sectorSize);
-        var offsetIntoSector = (int)(src - (sectorSize * currentSector));
-        ReadSector(currentSector, sectorBuffer);
-        while (count > 0 && src < hdr.DataLength)
+        data.AsSpan(start, length).CopyTo(buffer.AsSpan(offset));
+        offset += length;
+    });
+
+    private void Read(long position, long count, Action<byte[], int, int> write)
+    {
+        if (position < 0 || position + count > _header.DataLength)
+            throw new ArgumentException("The PFSC container has no more data.");
+        byte[] block = new byte[count > 0 ? _header.BlockSize : 0];
+        while (count > 0)
         {
-            if (offsetIntoSector >= sectorSize)
-            {
-                currentSector++;
-                ReadSector(currentSector, sectorBuffer);
-                offsetIntoSector = 0;
-            }
-            int bufferedRead = (int)Math.Min(sectorSize - offsetIntoSector, count);
-            Write(sectorBuffer, offsetIntoSector, bufferedRead);
-            count -= bufferedRead;
-            offsetIntoSector += bufferedRead;
-            src += bufferedRead;
+            int inside = (int)(position % _header.BlockSize), length = (int)Math.Min(_header.BlockSize - inside, count);
+            ReadSector((int)(position / _header.BlockSize), block);
+            write(block, inside, length);
+            position += length;
+            count -= length;
         }
     }
 
-    /// <summary>
-    /// Read `count` bytes at location `src` into the writeable Stream `dest`
-    /// </summary>
-    /// <param name="src">Byte offset into PFSC</param>
-    /// <param name="count">Number of bytes to read</param>
-    /// <param name="dest">Output stream</param>
-    public void Read(long src, long count, Stream dest)
-    {
-        Read(src, count, dest.Write);
-    }
-
-    /// <summary>
-    /// Read `count` bytes at location `src` into the byte array at offset `offset`
-    /// </summary>
-    /// <param name="src">Byte offset into PFSC</param>
-    /// <param name="buffer">Output byte array</param>
-    /// <param name="offset">Offset into byte array</param>
-    /// <param name="count">Number of bytes to read</param>
-    public void Read(long src, byte[] buffer, int offset, int count)
-    {
-        Read(src, count, (sectorBuffer, offsetIntoSector, bufferedRead) =>
-        {
-            Buffer.BlockCopy(sectorBuffer, offsetIntoSector, buffer, offset, bufferedRead);
-            offset += bufferedRead;
-        });
-    }
-
-    public void Dispose()
-    {
-        _accessor.Dispose();
-    }
+    /// <inheritdoc/>
+    public void Dispose() => _container.Dispose();
 
     [StructLayout(LayoutKind.Sequential, Pack = 4, Size = 0x30)]
-    private struct PFSCHdr
+    private readonly struct Header
     {
-        public int Magic;
-        public int Unk4;
-        public int Unk8;
-        public int BlockSz;
-        public long BlockSz2;
-        public long BlockOffsets;
-        public ulong DataStart;
-        public long DataLength;
+        public readonly int Magic;
+        public readonly int Version;
+        public readonly int Unknown;
+        public readonly int BlockSize;
+        public readonly long BlockSize2;
+        public readonly long PlacesStart;
+        public readonly long DataStart;
+        public readonly long DataLength;
     }
 }

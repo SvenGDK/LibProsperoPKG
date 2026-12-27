@@ -6,135 +6,135 @@ using System.Collections.Generic;
 
 namespace LibProsperoPkg.PKG;
 
-/// <summary>
-/// The parsed outer-container header of a PS5 PKG. Only the fields relevant to
-/// container inspection and validation are exposed; all multi-byte values are big-endian on disk.
-/// </summary>
+/// <summary>The header of the container. Its numbers are big-endian.</summary>
 public sealed class ProsperoPkgHeader
 {
-    /// <summary>The 4-byte magic, either <c>\x7FCNT</c> or <c>\x7FFIH</c>.</summary>
+    /// <summary>The first four bytes.</summary>
     public required byte[] Magic { get; init; }
 
-    /// <summary>Package flags (header offset 0x04).</summary>
+    /// <summary>The flags at 0x04.</summary>
     public uint Flags { get; init; }
 
-    /// <summary>Total number of entries in the entry table (header offset 0x10).</summary>
+    /// <summary>The number of all entries, at 0x10.</summary>
     public uint EntryCount { get; init; }
 
-    /// <summary>Number of system-container entries (header offset 0x14).</summary>
+    /// <summary>The number of the entries that are tables, at 0x14.</summary>
     public ushort ScEntryCount { get; init; }
 
-    /// <summary>Byte offset of the entry-meta table (header offset 0x18).</summary>
+    /// <summary>The place of the table of all entries, at 0x18.</summary>
     public uint EntryTableOffset { get; init; }
 
-    /// <summary>Offset of the package body (header offset 0x20).</summary>
+    /// <summary>The place of the first entry, at 0x20.</summary>
     public ulong BodyOffset { get; init; }
 
-    /// <summary>Size of the package body (header offset 0x28).</summary>
+    /// <summary>The size of all entries, at 0x28.</summary>
     public ulong BodySize { get; init; }
 
-    /// <summary>The 0x30-byte content id (header offset 0x40), NUL-trimmed.</summary>
+    /// <summary>The content ID, at 0x40.</summary>
     public string ContentId { get; init; } = "";
 
-    /// <summary>The DRM type (header offset 0x70).</summary>
+    /// <summary>The license type, at 0x70.</summary>
     public uint DrmType { get; init; }
 
-    /// <summary>The content type (header offset 0x74).</summary>
+    /// <summary>The content type, at 0x74.</summary>
     public uint ContentType { get; init; }
 
-    /// <summary>The content flags (header offset 0x78). Bit 31 is the console's is-patch input;
-    /// the patch-kind bits are interpreted by <see cref="LibProsperoPkg.NpDrm.ProsperoNpDrmContentInfo"/>.</summary>
+    /// <summary>The content flags, at 0x78. <see cref="LibProsperoPkg.NpDrm.ProsperoNpDrmContentInfo"/> has the kind of an update.</summary>
     public uint ContentFlags { get; init; }
 }
 
-/// <summary>
-/// A single entry-meta record from the PS5 PKG entry table (0x20 bytes on disk).
-/// </summary>
+/// <summary>An entry of the container.</summary>
 public sealed class ProsperoPkgEntry
 {
-    /// <summary>The entry id.</summary>
+    /// <summary>The number of the entry, when it is a known one.</summary>
     public ProsperoEntryId Id { get; init; }
 
-    /// <summary>The raw 32-bit entry id (some packages use ids outside <see cref="ProsperoEntryId"/>).</summary>
+    /// <summary>The number of the entry.</summary>
     public uint RawId { get; init; }
 
-    /// <summary>Offset of this entry's name within the name table.</summary>
+    /// <summary>The place of the file name in the list of names.</summary>
     public uint NameTableOffset { get; init; }
 
-    /// <summary>First flags word; bit 31 marks an encrypted entry.</summary>
+    /// <summary>The first flags. The highest bit marks an encrypted entry.</summary>
     public uint Flags1 { get; init; }
 
-    /// <summary>Second flags word; bits 12-15 hold the key index.</summary>
+    /// <summary>The second flags. The bits 12 to 15 have the number of the key.</summary>
     public uint Flags2 { get; init; }
 
-    /// <summary>Byte offset of this entry's data within the package.</summary>
+    /// <summary>The place of the data in the container.</summary>
     public uint DataOffset { get; init; }
 
-    /// <summary>Size in bytes of this entry's data.</summary>
+    /// <summary>The size of the data.</summary>
     public uint DataSize { get; init; }
 
-    /// <summary>The resolved entry name (from the name table), when available.</summary>
+    /// <summary>The file name, or null when the entry has none.</summary>
     public string? Name { get; set; }
 
-    /// <summary>The key index used to derive this entry's encryption key.</summary>
+    /// <summary>The number of the key for an encrypted entry.</summary>
     public uint KeyIndex => (Flags2 & 0xF000) >> 12;
 
-    /// <summary>True when this entry's data is encrypted.</summary>
+    /// <summary>True when the data is encrypted.</summary>
     public bool Encrypted => (Flags1 & ProsperoPkgLayout.EntryFlagEncrypted) != 0;
 }
 
-/// <summary>
-/// The parsed header of a finalized (FIH) image. Unlike the CNT header, every multi-byte
-/// value here is <b>little-endian</b> on disk. A finalized image is laid out as
-/// <c>[FIH header + digest table : 0x10000][encrypted PFS image : <see cref="PfsImageSize"/>]
-/// [embedded CNT metadata : at <see cref="EmbeddedCntOffset"/>]</c>; the embedded CNT's own
-/// <c>pfs_image_offset</c> points back to the shared image at <see cref="PfsImageOffset"/>.
-/// </summary>
+/// <summary>The first block of a complete package. Its numbers are little-endian. The image and the container are behind it.</summary>
 public sealed class ProsperoFihHeader
 {
-    /// <summary>The signed byte (FIH offset 0x05): <c>0x80</c> = official, <c>0x00</c> = debug.</summary>
+    /// <summary>The byte at 0x05: 0x80 for packages of the store, 0 for all others.</summary>
     public byte SignedByte { get; init; }
 
-    /// <summary>True when this is an official finalized image (signed byte 0x80).</summary>
+    /// <summary>True for a package of the store.</summary>
     public bool IsOfficial => SignedByte == 0x80;
 
-    /// <summary>
-    /// The finalized-image format version (FIH offset 0x06, little-endian). The console mount path
-    /// requires this to be <see cref="ProsperoPkgLayout.FihRequiredFormatVersion"/> (3).
-    /// </summary>
+    /// <summary>The version of the format, at 0x06. The console needs <see cref="ProsperoPkgLayout.FihRequiredFormatVersion"/>.</summary>
     public ushort FormatVersion { get; init; }
 
-    /// <summary>True when <see cref="FormatVersion"/> is the value the mount path requires (3).</summary>
+    /// <summary>True when the console knows the version.</summary>
     public bool IsSupportedFormatVersion => FormatVersion == ProsperoPkgLayout.FihRequiredFormatVersion;
 
-    /// <summary>Offset of the shared encrypted PFS image within the finalized file (FIH offset 0x10).</summary>
+    /// <summary>The place of the image, at 0x10.</summary>
     public ulong PfsImageOffset { get; init; }
 
-    /// <summary>Size in bytes of the shared encrypted PFS image (FIH offset 0x18).</summary>
+    /// <summary>The size of the image, at 0x18.</summary>
     public ulong PfsImageSize { get; init; }
 
-    /// <summary>Offset of the embedded CNT metadata container (FIH offset 0x58).</summary>
+    /// <summary>The place of the superblock of the image, at 0x20. It is behind the files.</summary>
+    public ulong SuperblockOffset { get; init; }
+
+    /// <summary>The place of the container, at 0x58.</summary>
     public ulong EmbeddedCntOffset { get; init; }
 }
 
-/// <summary>The fully parsed outer container: header plus the resolved entry list.</summary>
+/// <summary>The headers of a package and the entries of its container.</summary>
 public sealed class ProsperoPkg
 {
-    /// <summary>The detected package type.</summary>
+    /// <summary>The kind of the package.</summary>
     public required ProsperoPkgType Type { get; init; }
 
-    /// <summary>
-    /// The parsed CNT header. For a metadata (CNT) package this is the file header; for a
-    /// finalized (FIH) image this is the header of the <b>embedded</b> CNT container.
-    /// </summary>
+    /// <summary>The header of the container, or null when it cannot be read.</summary>
     public ProsperoPkgHeader? Header { get; init; }
 
-    /// <summary>
-    /// The entry-meta table records. For a finalized (FIH) image these come from the embedded
-    /// CNT container.
-    /// </summary>
+    /// <summary>The entries of the container.</summary>
     public IReadOnlyList<ProsperoPkgEntry> Entries { get; init; } = Array.Empty<ProsperoPkgEntry>();
 
-    /// <summary>The parsed finalized-image header, or <see langword="null"/> for a CNT package.</summary>
+    /// <summary>The first block of a complete package, or null when the file is only a container.</summary>
     public ProsperoFihHeader? Fih { get; init; }
+
+    /// <summary>
+    /// True when the image is not encrypted and has the mark of fake-signed packages, see
+    /// <see cref="PFS.ProsperoPfsKeys.PlainImageSeed"/>.
+    /// </summary>
+    public bool HasPlainImage { get; init; }
+
+    /// <summary>The size of the file.</summary>
+    public long Length { get; init; }
+
+    /// <summary>The place of the container in the file. It is 0 when the file is only a container.</summary>
+    public long ContainerOffset => (long)(Fih?.EmbeddedCntOffset ?? 0);
+
+    /// <summary>
+    /// The place behind the container, or behind the image when the container cannot be read. A smaller file is not complete. Packages for
+    /// debugging have installation data there.
+    /// </summary>
+    public long ContainerEnd => ContainerOffset + (long)((Header?.BodyOffset + Header?.BodySize) ?? 0);
 }

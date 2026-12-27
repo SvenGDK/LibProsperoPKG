@@ -1,669 +1,364 @@
-// PS Multi Tools - Backup manager and toolkit for PS5 consoles.
+// LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
+// naps_pkg_layout.dat: the table with the place of every block of the inner image. The image itself has
+// only the bare packed blocks, so nothing in it can be read without this table.
 //
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-// GNU Affero General Public License for more details.
+// All values are little-endian:
+//   header    16 bytes  number of starts - 1 (24 bits), 2 = Kraken (2), number of keys - 1 (2),
+//                       number of patterns (4), number of units of 256 KiB (24);
+//                       number of 64 KiB blocks of the packed image (24), number of records - 2 (24)
+//   blocks     8 each   one empty entry for each 64 KiB block of the packed image
+//   patterns   8 each   orders of bytes, see ProsperoPfsShuffle. Tables of this library have none
+//   starts     6 each   place in the unpacked image (5 bytes) and a mark: 0x40 for gaps and for the end.
+//                       One for every file with content and every gap, then the empty area, the tables
+//                       of the file system and the end of the image. Images without data have only the last two
+//   index     10 each   for 8 units: number of the first record (3 bytes) and 7 distances to it.
+//                       One entry more than needed when the number of units is a multiple of 8
+//   records    9 each   on the next multiple of 8
 //
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.
-//
-//
-// Decoder and lossless serializer for the NAPS streaming layout (`naps_pkg_layout.dat`) of a PS5
-// finalized image. The on-disk `PackageLayout_NAPS` structure backs the
-// streaming output formats (`nwonly` / `bd+nw`).
-//
-// Format boundary - the on-disk format is fully modeled. `Parse` decodes and
-// `BuildLayout` re-serializes; `BuildLayout(Parse(x)) == x` for all 544 bytes of a layout
-// block (block 5 of the outer image: 533 section content + 11 trailing zero pad to a
-// 16-byte boundary). `EncodeCblockInfoEntry` repacks every entry from its model fields (not the raw
-// bytes), so the full bit model - not just the section strides - is exercised by the round-trip.
-// Header decode: NumFiles=7, compType=2 (Kraken), Keys=1, Shuffle=0, UBlocks=19,
-// OuterBlocks=5, CblockInfo=45.
-//
-// Value boundary - this type does not fabricate the record values; it (de)serializes them. The values
-// describe the exact layout of the NAPS-compressed + AES-XTS-encrypted download
-// stream* (the nwonly representation of the package), NOT merely the inner PFS image:
-// * CblockInfo coffsetStart256K/coffsetStartMod256K/coffsetEndMod256K/clenEvenMinus1 = compressed
-// byte offsets and lengths of the Oodle-Kraken-compressed download blocks (even/odd halves);
-// * m_tweakIdxStart / m_keyTableIdx = the AES-XTS sector (tweak) and key-table slot of each
-// encrypted run in that stream (e.g. tweakIdx runs 0,2,4,4,6,6,...,8,0);
-// * m_KdePredictor / m_shuffleIdx / m_even / m_odd = the NAPS delta-predictor, pre-compression
-// shuffle selection and even/odd interleave decisions;
-// * m_isRunBase segments the stream into runs (a run-base marker + its member blocks);
-// * fidx (type + 40-bit m_uoffsetStart) and u2c (uint24 m_infoOffset9BBase + 7 deltas =>
-// start_cblockinfo_index per ublock) map files and uncompressed blocks into that stream.
-// The values are encoder-defined because compressed sizes are produced by the Kraken encoder.
-// This type models the on-disk format, serializes each field, and preserves the value semantics above.
-// The bit packing of the two 64-bit header words and the inter-field bit offsets of the 9-byte
-// CblockInfo record are exercised by the round-trip serializer.
-
+// A record is a block or a full position:
+//   block      place in the package modulo 256 KiB (18 bits), 0 (2), place in the unpacked image modulo
+//              256 KiB (18), packed size of the first 128 KiB - 1 (17), kind of both halves (3 + 3), 0 (7),
+//              number of the pattern (4) or 0
+//   position   end of the block in front of it modulo 256 KiB (18), 1 (1), place of the next block in
+//              steps of 32 KiB, always even (28), key (2), the same in steps of 128 KiB, always even (24)
+// The packed size of a block follows from the place of the next one. Every 16th record is a position. The
+// table ends with a position and one more record.
+#nullable enable
+using LibProsperoPkg.PFS;
+using LibProsperoPkg.PFS.Compression;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 
 namespace LibProsperoPkg.PKG;
 
-/// <summary>
-/// Section counts of a <c>naps_pkg_layout.dat</c> structure. Every count is the number of records
-/// in the matching section; the strides are fixed and validated (see <see cref="ProsperoNapsLayout"/>).
-/// </summary>
-/// <param name="NumFiles">Files in the package (<c>m_numFilesMinus1 + 1</c>).</param>
-/// <param name="CompressionType">Oodle codec selector (<c>m_compressionType</c>).</param>
-/// <param name="NumKeys">Encryption keys (<c>m_numKeysMinus1 + 1</c>).</param>
-/// <param name="NumShufflePatterns">Shuffle-pattern entries (0 = no shuffling).</param>
-/// <param name="NumUBlocks">Uncompressed blocks (<c>m_numUBlocks</c>).</param>
-/// <param name="NumOuterBlocks">Outer-block entries (<c>m_numOuterBlocks</c>).</param>
-/// <param name="NumCblockInfo">CblockInfo entries (<c>m_numCblockInfoMinus2 + 2</c>).</param>
-public readonly record struct NapsLayoutCounts(
-    int NumFiles,
-    byte CompressionType,
-    int NumKeys,
-    int NumShufflePatterns,
-    int NumUBlocks,
-    int NumOuterBlocks,
-    int NumCblockInfo)
+/// <summary>A block of at most 256 KiB in <c>naps_pkg_layout.dat</c>.</summary>
+/// <param name="Offset">Place in the packed image (<c>pfs_image.dat</c>).</param>
+/// <param name="PackedSize">Size in the packed image. The block is stored as it is when this is <paramref name="Size"/>.</param>
+/// <param name="Start">Place in the unpacked image.</param>
+/// <param name="Size">Size of the unpacked data.</param>
+/// <param name="FirstPackedSize">Packed size of the first 128 KiB.</param>
+/// <param name="FirstKind">How the first 128 KiB are stored.</param>
+/// <param name="SecondKind">How the rest is stored.</param>
+public readonly record struct ProsperoNapsBlock(
+    long Offset, int PackedSize, long Start, int Size, int FirstPackedSize, ProsperoHalfKind FirstKind, ProsperoHalfKind SecondKind)
 {
-    /// <summary>
-    /// Number of 10-byte <c>CblockInfoOffsetByUblockIdxCompressed</c> (u2c) entries: <c>(m_numUBlocks + 8) &gt;&gt; 3</c>.
-    /// Each entry covers a group of 8 uncompressed blocks (a uint24 base plus 7 per-ublock deltas); the
-    /// <c>+8</c> (rather than <c>+7</c>) adds a trailing group whenever the block count is a multiple of 8.
-    /// </summary>
-    public int NumU2cEntries => ((NumUBlocks + 8) >> 3);
+    /// <summary>The order the bytes of the block have been brought into before they were packed. This library uses none.</summary>
+    public ProsperoPfsShufflePattern Pattern { get; init; }
+}
+
+/// <summary>The content of a <c>naps_pkg_layout.dat</c>.</summary>
+public sealed class ProsperoNapsTable
+{
+    /// <summary>Number of 64 KiB blocks of the packed image.</summary>
+    public required int ImageBlocks { get; init; }
 
     /// <summary>
-    /// Number of 6-byte <c>UncompressedOffsetStartByFileIdx</c> (fidx) entries. There is one entry per
-    /// file plus one trailing sentinel (the total uncompressed size), i.e. <c>m_numFilesMinus1 + 2</c>
-    /// which equals <see cref="NumFiles"/> + 1.
+    /// Places in the unpacked image: every file with content and every gap, then the empty area, the tables
+    /// of the file system and the end of the image.
     /// </summary>
-    public int NumFileOffsetEntries => NumFiles + 1;
-}
+    public required IReadOnlyList<long> Starts { get; init; }
 
-/// <summary>Byte offset and size of one NAPS section inside the layout blob.</summary>
-/// <param name="Offset">Offset from the start of the blob.</param>
-/// <param name="Size">Section size in bytes.</param>
-/// <param name="Stride">Per-entry stride in bytes.</param>
-/// <param name="Count">Number of entries.</param>
-public readonly record struct NapsSection(long Offset, long Size, int Stride, int Count);
+    /// <summary>All blocks in the order of their place in the unpacked image.</summary>
+    public required IReadOnlyList<ProsperoNapsBlock> Blocks { get; init; }
 
-/// <summary>Map of all NAPS sections in their on-disk order.</summary>
-/// <param name="Header">The 16-byte <c>[PackageLayout_NAPS]</c> header.</param>
-/// <param name="OuterBlockDigest">8-byte outer-block entries.</param>
-/// <param name="ShufflePattern">8-byte shuffle-pattern entries.</param>
-/// <param name="UncompressedOffsetStartByFileIdx">6-byte per-file uncompressed-offset entries.</param>
-/// <param name="CblockInfoOffsetByUblockIdxCompressed">10-byte u2c entries.</param>
-/// <param name="CblockInfo">9-byte CblockInfo entries.</param>
-/// <param name="TotalSize">Total layout size (end of the last section).</param>
-public readonly record struct NapsSectionMap(
-    NapsSection Header,
-    NapsSection OuterBlockDigest,
-    NapsSection ShufflePattern,
-    NapsSection UncompressedOffsetStartByFileIdx,
-    NapsSection CblockInfoOffsetByUblockIdxCompressed,
-    NapsSection CblockInfo,
-    long TotalSize);
-
-/// <summary>
-/// A 6-byte <c>UncompressedOffsetStartByFileIdx</c> (fidx) entry: a 40-bit little-endian
-/// uncompressed start offset followed by a 1-byte <c>type</c> (validated layout
-/// <c>offset[0..5) LE + type[5]</c>). The last real entry carries the total inner logical size with
-/// <c>type=0x40</c>; a fixed trailer sentinel follows the per-file entries.
-/// </summary>
-/// <param name="Type">The per-file <c>type</c> byte (byte 5 of the entry).</param>
-/// <param name="UncompressedOffsetStart">40-bit little-endian uncompressed start offset (bytes 0..4).</param>
-public readonly record struct NapsFileOffsetEntry(byte Type, ulong UncompressedOffsetStart);
-
-/// <summary>
-/// A 10-byte <c>CblockInfoOffsetByUblockIdxCompressed</c> (u2c) entry. Layout matches the
-/// dump format <c>u2c[..] : m_infoOffset9BBase=%06lx, m_deltaFromBase=%02x ×7</c>
-/// (uint24 base + seven delta bytes). Each entry covers 8 uncompressed blocks; the per-ublock
-/// <c>start_cblockinfo_index</c> is <see cref="StartCblockInfoIndex"/>.
-/// </summary>
-/// <param name="InfoOffset9BBase">uint24 base index into the CblockInfo section.</param>
-/// <param name="DeltaFromBase">Seven per-ublock deltas added to <paramref name="InfoOffset9BBase"/>.</param>
-public readonly record struct NapsU2cEntry(uint InfoOffset9BBase, byte[] DeltaFromBase)
-{
     /// <summary>
-    /// Derived <c>start_cblockinfo_index</c> for each of the 8 uncompressed blocks this entry covers.
-    /// Index 0 is the base itself; indices 1..7 add the matching delta byte.
+    /// True for a table of LibProsperoPkg up to version 2.6.0. These tables have no mark for difference
+    /// literals, no blocks for packed files over 256 KiB, and other mistakes.
     /// </summary>
-    public IReadOnlyList<uint> StartCblockInfoIndex
-    {
-        get
-        {
-            var result = new uint[8];
-            result[0] = InfoOffset9BBase;
-            for (int i = 0; i < 7 && i < DeltaFromBase.Length; i++)
-                result[i + 1] = InfoOffset9BBase + DeltaFromBase[i];
-            return result;
-        }
-    }
+    public required bool IsOld { get; init; }
+
+    /// <summary>Place of the tables of the file system in the unpacked image.</summary>
+    public long TablesStart => Starts[^2];
+
+    /// <summary>Size of the unpacked image.</summary>
+    public long ImageSize => Starts[^1];
 }
 
-/// <summary>
-/// A 9-byte <c>CblockInfo</c> entry. The two record formats and every field name come from
-/// the dump format strings; the exact bit OFFSETS are the modeled layout (see file header).
-/// </summary>
-public readonly record struct NapsCblockInfoEntry
-{
-    /// <summary>Raw 9 bytes of the record, always preserved verbatim.</summary>
-    public byte[] Raw { get; init; }
-
-    /// <summary>True for the run-base format, false for the per-block format.</summary>
-    public bool IsRunBase { get; init; }
-
-    // Non-run-base fields (valid when IsRunBase is false).
-
-    /// <summary><c>m_coffsetStartMod256K</c> (18 bits). Model bit-offset.</summary>
-    public uint CoffsetStartMod256K { get; init; }
-
-    /// <summary><c>m_uoffsetStart</c> (18 bits). Model bit-offset.</summary>
-    public uint UoffsetStart { get; init; }
-
-    /// <summary><c>m_clenEvenMinus1</c> (17 bits). Model bit-offset.</summary>
-    public uint ClenEvenMinus1 { get; init; }
-
-    /// <summary><c>m_even</c> flag. Model bit-offset.</summary>
-    public byte Even { get; init; }
-
-    /// <summary><c>m_odd</c> flag. Model bit-offset.</summary>
-    public byte Odd { get; init; }
-
-    /// <summary><c>m_KdePredictor</c> (3 bits). Model bit-offset.</summary>
-    public byte KdePredictor { get; init; }
-
-    /// <summary><c>m_shuffleIdx</c> (4 bits). Model bit-offset.</summary>
-    public byte ShuffleIdx { get; init; }
-
-    // Run-base fields (valid when IsRunBase is true).
-
-    /// <summary><c>m_coffsetEndMod256K</c> (18 bits). Model bit-offset.</summary>
-    public uint CoffsetEndMod256K { get; init; }
-
-    /// <summary><c>m_tweakIdxStart</c> (up to 28 bits). Model bit-offset.</summary>
-    public uint TweakIdxStart { get; init; }
-
-    /// <summary><c>m_keyTableIdx</c>. Model bit-offset.</summary>
-    public byte KeyTableIdx { get; init; }
-
-    /// <summary><c>m_coffsetStart256K</c> (24 bits). Model bit-offset.</summary>
-    public uint CoffsetStart256K { get; init; }
-}
-
-/// <summary>A fully parsed <c>naps_pkg_layout.dat</c> blob (raw section slices + decoded entries).</summary>
-public sealed class NapsLayoutDocument
-{
-    /// <summary>Section counts.</summary>
-    public required NapsLayoutCounts Counts { get; init; }
-
-    /// <summary>Section offset/size map.</summary>
-    public required NapsSectionMap Map { get; init; }
-
-    /// <summary>Raw 8-byte outer-block entries (values are key-gated; preserved verbatim).</summary>
-    public required IReadOnlyList<byte[]> OuterBlockDigests { get; init; }
-
-    /// <summary>Raw 8-byte shuffle-pattern entries.</summary>
-    public required IReadOnlyList<byte[]> ShufflePatterns { get; init; }
-
-    /// <summary>Decoded 6-byte per-file uncompressed-offset entries.</summary>
-    public required IReadOnlyList<NapsFileOffsetEntry> FileOffsets { get; init; }
-
-    /// <summary>Decoded 10-byte u2c entries.</summary>
-    public required IReadOnlyList<NapsU2cEntry> CblockInfoOffsetByUblock { get; init; }
-
-    /// <summary>Decoded 9-byte CblockInfo entries.</summary>
-    public required IReadOnlyList<NapsCblockInfoEntry> CblockInfos { get; init; }
-}
-
-/// <summary>
-/// Decoder for the PS5 <c>naps_pkg_layout.dat</c> (<c>PackageLayout_NAPS</c>) structure.
-/// Decodes existing bytes; never produces or fabricates the key-gated streaming values. See the file
-/// header for the exact confirmed-vs-model boundary.
-/// </summary>
+/// <summary>Reads and writes <c>naps_pkg_layout.dat</c>. See the file header for the format.</summary>
 public static class ProsperoNapsLayout
 {
-    /// <summary>On-disk file name of the NAPS layout structure.</summary>
+    /// <summary>Name of the table in the outer file system.</summary>
     public const string FileName = "naps_pkg_layout.dat";
 
-    /// <summary>Size of the <c>[PackageLayout_NAPS]</c> header (two packed 64-bit words).</summary>
-    public const int HeaderSize = 16;
+    private const int UnitSize = ProsperoInnerImagePlan.UnitSize;
+    private const int BlockSize = ProsperoInnerImagePlan.BlockSize;
+    private const int HeaderSize = 16;
+    private const int PatternSize = 8;
+    private const int StartSize = 6;
+    private const int UnitsPerGroup = 8;
+    private const int GroupSize = 10;
+    private const int RecordSize = 9;
+    private const byte UnusedMark = 0x40;
+    private const ulong UnitMask = UnitSize - 1;
+    private const ulong PositionBit = 1UL << 18;
 
-    /// <summary>Stride of an <c>OuterBlockDigest</c> entry (validated: <c>(=8*%lld)</c>).</summary>
-    public const int OuterBlockDigestStride = 8;
-
-    /// <summary>Stride of a <c>ShufflePattern</c> entry (validated: <c>(=8*%lld)</c>).</summary>
-    public const int ShufflePatternStride = 8;
-
-    /// <summary>Stride of an <c>UncompressedOffsetStartByFileIdx</c> entry (validated: <c>(=6*%lld)</c>).</summary>
-    public const int FileOffsetStride = 6;
-
-    /// <summary>Stride of a <c>CblockInfoOffsetByUblockIdxCompressed</c> entry (validated: <c>(=10*%lld)</c>).</summary>
-    public const int U2cStride = 10;
-
-    /// <summary>Stride of a <c>CblockInfo</c> entry (validated: <c>(=9*%lld)</c>).</summary>
-    public const int CblockInfoStride = 9;
-
-    // ---- Header (MODEL packing) ------------------------------------------------------------------
-
-    /// <summary>
-    /// Decode the 16-byte header into section counts. The field names come from the
-    /// dump-format strings (<c>m_numFilesMinus1</c>, <c>m_numKeysMinus1</c>,
-    /// <c>m_numShufflePatterns</c>, <c>m_numUBlocks</c>, <c>m_numOuterBlocks</c>,
-    /// <c>m_numCblockInfoMinus2</c>): <c>NumFiles=7, compType=2, Keys=1, Shuffle=0, UBlocks=19,
-    /// OuterBlocks=5, CblockInfo=45</c> all decode and re-encode to the exact header bytes.
-    /// </summary>
-    public static NapsLayoutCounts DecodeHeader(ReadOnlySpan<byte> header)
+    /// <summary>Places of the parts of a table.</summary>
+    private readonly record struct Sections(int Starts, int Index, int Records, int End)
     {
-        if (header.Length < HeaderSize)
-            throw new ArgumentException($"NAPS header needs {HeaderSize} bytes.", nameof(header));
-
-        ulong word0 = BinaryPrimitives.ReadUInt64LittleEndian(header[..8]);
-        ulong word1 = BinaryPrimitives.ReadUInt64LittleEndian(header.Slice(8, 8));
-
-        int numFilesMinus1 = (int)(word0 & 0xFFFFFF);
-        byte compressionType = (byte)((word0 >> 24) & 0x3);
-        int numKeysMinus1 = (int)((word0 >> 26) & 0x3);
-        int numShufflePatterns = (int)((word0 >> 28) & 0xF);
-        int numUBlocks = (int)((word0 >> 32) & 0xFFFFFF);
-
-        int numOuterBlocks = (int)(word1 & 0xFFFFFF);
-        int numCblockInfoMinus2 = (int)((word1 >> 24) & 0xFFFFFF);
-
-        return new NapsLayoutCounts(
-            NumFiles: numFilesMinus1 + 1,
-            CompressionType: compressionType,
-            NumKeys: numKeysMinus1 + 1,
-            NumShufflePatterns: numShufflePatterns,
-            NumUBlocks: numUBlocks,
-            NumOuterBlocks: numOuterBlocks,
-            NumCblockInfo: numCblockInfoMinus2 + 2);
-    }
-
-    /// <summary>Encode section counts back into a 16-byte header (inverse of <see cref="DecodeHeader"/>).</summary>
-    public static byte[] EncodeHeader(NapsLayoutCounts counts)
-    {
-        ulong word0 =
-              ((ulong)(uint)(counts.NumFiles - 1) & 0xFFFFFF)
-            | ((ulong)(counts.CompressionType & 0x3) << 24)
-            | ((ulong)(uint)((counts.NumKeys - 1) & 0x3) << 26)
-            | ((ulong)(uint)(counts.NumShufflePatterns & 0xF) << 28)
-            | ((ulong)(uint)(counts.NumUBlocks & 0xFFFFFF) << 32);
-
-        ulong word1 =
-              ((ulong)(uint)(counts.NumOuterBlocks & 0xFFFFFF))
-            | ((ulong)(uint)((counts.NumCblockInfo - 2) & 0xFFFFFF) << 24);
-
-        var header = new byte[HeaderSize];
-        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(0, 8), word0);
-        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(8, 8), word1);
-        return header;
-    }
-
-    // ---- Section map (fixed strides) -----------------------------------------------------------
-
-    /// <summary>
-    /// Compute the offset/size of every section from the counts using the fixed strides and the
-    /// fixed on-disk order. This split is exact given correct counts.
-    /// </summary>
-    public static NapsSectionMap SectionMap(NapsLayoutCounts counts)
-        => SectionMap(counts, counts.NumFileOffsetEntries);
-
-    /// <summary>
-    /// Section map with an EXPLICIT fidx (UncompressedOffsetStartByFileIdx) entry count. The fidx count is
-    /// NOT a fixed function of <see cref="NapsLayoutCounts.NumFiles"/> — it also carries per-padding/metadata
-    /// pseudo-entries emitted by the compressor's addData/flush, so it varies per package (DebugSettings = 9,
-    /// Downloads = 7). Callers that know the real count (parse: derived from the blob length; build: the
-    /// document's FileOffsets count) pass it here; the fixed-count overload keeps the legacy NumFiles+1 default.
-    /// </summary>
-    public static NapsSectionMap SectionMap(NapsLayoutCounts counts, int fidxEntryCount)
-    {
-        long pos = 0;
-        var header = new NapsSection(pos, HeaderSize, HeaderSize, 1);
-        pos += HeaderSize;
-
-        var ob = new NapsSection(pos, (long)counts.NumOuterBlocks * OuterBlockDigestStride, OuterBlockDigestStride, counts.NumOuterBlocks);
-        pos += ob.Size;
-
-        var sp = new NapsSection(pos, (long)counts.NumShufflePatterns * ShufflePatternStride, ShufflePatternStride, counts.NumShufflePatterns);
-        pos += sp.Size;
-
-        var fidx = new NapsSection(pos, (long)fidxEntryCount * FileOffsetStride, FileOffsetStride, fidxEntryCount);
-        pos += fidx.Size;
-
-        int u2cCount = counts.NumU2cEntries;
-        var u2c = new NapsSection(pos, (long)u2cCount * U2cStride, U2cStride, u2cCount);
-        pos += u2c.Size;
-
-        var cbi = new NapsSection(pos, (long)counts.NumCblockInfo * CblockInfoStride, CblockInfoStride, counts.NumCblockInfo);
-        pos += cbi.Size;
-
-        return new NapsSectionMap(header, ob, sp, fidx, u2c, cbi, pos);
-    }
-
-    /// <summary>
-    /// Derive the real fidx entry count from an exact-size NAPS blob. CblockInfo is the last section (no
-    /// trailer), so its start = blobLength − NumCblockInfo·9; the fidx count is what remains after the
-    /// fixed header/outer-block/shuffle/u2c sections. Returns <c>NumFiles+1</c> as a fallback when the blob is
-    /// padded or the arithmetic is not exact.
-    /// </summary>
-    public static int DeriveFidxEntryCount(NapsLayoutCounts counts, long blobLength)
-    {
-        long fixedBefore = HeaderSize
-            + (long)counts.NumOuterBlocks * OuterBlockDigestStride
-            + (long)counts.NumShufflePatterns * ShufflePatternStride
-            + (long)counts.NumU2cEntries * U2cStride;
-        long cblockStart = blobLength - (long)counts.NumCblockInfo * CblockInfoStride;
-        long fidxBytes = cblockStart - fixedBefore;
-        if (fidxBytes >= 0 && fidxBytes % FileOffsetStride == 0)
+        public static Sections Of(int entries, int starts, int units, int records)
         {
-            int derived = (int)(fidxBytes / FileOffsetStride);
-            if (derived >= 1)
-                return derived;
+            int startsAt = checked(HeaderSize + (entries * 8)), indexAt = checked(startsAt + (starts * StartSize));
+            int recordsAt = (indexAt + (((units / UnitsPerGroup) + 1) * GroupSize) + 7) & ~7;
+            return new Sections(startsAt, indexAt, recordsAt, (checked(recordsAt + (records * RecordSize)) + 14) & ~7);
         }
-        return counts.NumFileOffsetEntries;
     }
 
-    // ---- Entry decoders ---------------------------------------------------------------------------
+    // ---- Writing ----
 
-    /// <summary>Decode a 6-byte fidx entry (validated layout: 40-bit LE offset + 1 type byte).</summary>
-    public static NapsFileOffsetEntry DecodeFileOffsetEntry(ReadOnlySpan<byte> entry)
+    /// <summary>Builds the table for an image. All blocks of the plan have to be packed.</summary>
+    /// <param name="plan">The arrangement of the image.</param>
+    /// <param name="imageBlocks">Number of 64 KiB blocks of the packed image.</param>
+    internal static byte[] Build(ProsperoInnerImagePlan plan, int imageBlocks)
     {
-        if (entry.Length < FileOffsetStride)
-            throw new ArgumentException($"fidx entry needs {FileOffsetStride} bytes.", nameof(entry));
-
-        ulong offset = 0;
-        for (int i = 0; i < 5; i++)
-            offset |= (ulong)entry[i] << (8 * i);
-        byte type = entry[5];
-        return new NapsFileOffsetEntry(type, offset);
-    }
-
-    /// <summary>Encode a 6-byte fidx entry (inverse of <see cref="DecodeFileOffsetEntry"/>).</summary>
-    public static byte[] EncodeFileOffsetEntry(NapsFileOffsetEntry entry)
-    {
-        var buffer = new byte[FileOffsetStride];
-        ulong offset = entry.UncompressedOffsetStart;
-        for (int i = 0; i < 5; i++)
-            buffer[i] = (byte)(offset >> (8 * i));
-        buffer[5] = entry.Type;
-        return buffer;
-    }
-
-    /// <summary>Decode a 10-byte u2c entry (validated layout: uint24 base + 7 delta bytes).</summary>
-    public static NapsU2cEntry DecodeU2cEntry(ReadOnlySpan<byte> entry)
-    {
-        if (entry.Length < U2cStride)
-            throw new ArgumentException($"u2c entry needs {U2cStride} bytes.", nameof(entry));
-
-        uint baseOffset = (uint)(entry[0] | (entry[1] << 8) | (entry[2] << 16));
-        var deltas = new byte[7];
-        entry.Slice(3, 7).CopyTo(deltas);
-        return new NapsU2cEntry(baseOffset, deltas);
-    }
-
-    /// <summary>Encode a 10-byte u2c entry (inverse of <see cref="DecodeU2cEntry"/>).</summary>
-    public static byte[] EncodeU2cEntry(NapsU2cEntry entry)
-    {
-        var buffer = new byte[U2cStride];
-        buffer[0] = (byte)entry.InfoOffset9BBase;
-        buffer[1] = (byte)(entry.InfoOffset9BBase >> 8);
-        buffer[2] = (byte)(entry.InfoOffset9BBase >> 16);
-        for (int i = 0; i < 7 && i < entry.DeltaFromBase.Length; i++)
-            buffer[3 + i] = entry.DeltaFromBase[i];
-        return buffer;
-    }
-
-    /// <summary>
-    /// Decode a 9-byte CblockInfo entry. The round-trip re-encodes every CblockInfo record of a
-    /// <c>naps_pkg_layout.dat</c> exactly: the discriminator
-    /// (<c>m_isRunBase</c> at bit 18), the field set, and all bit offsets re-encode to the exact
-    /// on-disk bytes. Field widths match the dump-format hints. The raw bytes
-    /// are always preserved on <see cref="NapsCblockInfoEntry.Raw"/>.
-    /// </summary>
-    public static NapsCblockInfoEntry DecodeCblockInfoEntry(ReadOnlySpan<byte> entry)
-    {
-        if (entry.Length < CblockInfoStride)
-            throw new ArgumentException($"cblockinfo entry needs {CblockInfoStride} bytes.", nameof(entry));
-
-        var raw = new byte[CblockInfoStride];
-        entry[..CblockInfoStride].CopyTo(raw);
-
-        // Read the 72-bit record as a little-endian value.
-        ulong lo = 0;
-        for (int i = 0; i < 8; i++)
-            lo |= (ulong)raw[i] << (8 * i);
-        ulong hi = raw[8];
-
-        bool isRunBase = ((lo >> 18) & 1) != 0;
-        uint coffsetMod256K = (uint)(lo & 0x3FFFF);
-
-        if (!isRunBase)
+        int units = checked((int)((plan.End + UnitSize - 1) / UnitSize)), records = plan.Records, starts = plan.Starts.Count;
+        Sections sections = Sections.Of(imageBlocks, starts, units, records + 2);
+        byte[] table = new byte[sections.End];
+        BinaryPrimitives.WriteUInt64LittleEndian(table, (uint)(starts - 1) | (2UL << 24) | ((ulong)units << 32));
+        BinaryPrimitives.WriteUInt64LittleEndian(table.AsSpan(8), (uint)imageBlocks | ((ulong)records << 24));
+        for (int i = 0; i < starts; i++)
         {
-            return new NapsCblockInfoEntry
+            Span<byte> entry = table.AsSpan(sections.Starts + (i * StartSize), StartSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry, (uint)plan.Starts[i]);
+            entry[4] = (byte)(plan.Starts[i] >> 32);
+            entry[5] = plan.IsUnused(i) ? UnusedMark : (byte)0;
+        }
+
+        // The first record of every unit. Units behind the last block have the number of the last record.
+        int[] first = new int[((units / UnitsPerGroup) + 1) * UnitsPerGroup];
+        Array.Fill(first, records + 1);
+        int record = 0, unit = 0;
+        long end = 0;
+        foreach (ProsperoInnerBlock block in plan.Blocks)
+        {
+            if (block.HasPosition)
+                PutPosition(end, block.Offset / BlockSize, block.Offset / UnitSize);
+            for (; (long)unit * UnitSize <= block.Start; unit++)
+                first[unit] = record;
+            Put(((ulong)block.Offset & UnitMask) | (((ulong)block.Start & UnitMask) << 20)
+                | ((ulong)(block.FirstPackedSize - 1) << 38)
+                | (KindBits(block.FirstKind) << 55) | (KindBits(block.SecondKind) << 58));
+            end = block.Offset + block.PackedSize;
+        }
+        PutPosition(end, 0, end / UnitSize);
+        Put(((ulong)end & UnitMask) | (1UL << 19) | (((ulong)plan.End & UnitMask) << 20));
+
+        for (int group = 0; group < first.Length / UnitsPerGroup; group++)
+        {
+            Span<byte> entry = table.AsSpan(sections.Index + (group * GroupSize), GroupSize);
+            int start = first[group * UnitsPerGroup];
+            entry[0] = (byte)start;
+            entry[1] = (byte)(start >> 8);
+            entry[2] = (byte)(start >> 16);
+            for (int i = 1; i < UnitsPerGroup; i++)
+                entry[2 + i] = checked((byte)(first[(group * UnitsPerGroup) + i] - start));
+        }
+        return table;
+
+        void Put(ulong bits) => BinaryPrimitives.WriteUInt64LittleEndian(table.AsSpan(sections.Records + (record++ * RecordSize)), bits);
+
+        void PutPosition(long previousEnd, long block, long place)
+        {
+            table[sections.Records + (record * RecordSize) + 8] = (byte)(place * 2 >> 15);
+            Put(((ulong)previousEnd & UnitMask) | PositionBit | ((ulong)(block * 2) << 19) | ((ulong)(place * 2) << 49));
+        }
+
+        // The mark for stored halves is not written. It follows from the sizes.
+        static ulong KindBits(ProsperoHalfKind kind) => (ulong)(kind & ~ProsperoHalfKind.Stored);
+    }
+
+    // ---- Reading ----
+
+    /// <summary>A record of a block before its place in the unpacked image is known.</summary>
+    private readonly record struct Record(long Offset, int PackedSize, ulong Bits, ProsperoPfsShufflePattern Pattern)
+    {
+        public ProsperoHalfKind FirstKind => (ProsperoHalfKind)((Bits >> 55) & 7);
+        public ProsperoHalfKind SecondKind => (ProsperoHalfKind)((Bits >> 58) & 7);
+        public int FirstPackedSize => (int)((Bits >> 38) & 0x1FFFF) + 1;
+        public long PlaceInUnit => (long)((Bits >> 20) & UnitMask);
+
+        public ProsperoNapsBlock At(long start, int size)
+            => new(Offset, PackedSize, start, size, FirstPackedSize, FirstKind, SecondKind) { Pattern = Pattern };
+    }
+
+    /// <summary>Reads a table. Tables of older versions of this library are understood too.</summary>
+    /// <exception cref="InvalidDataException">The table is damaged.</exception>
+    public static ProsperoNapsTable Parse(ReadOnlySpan<byte> table)
+    {
+        if (table.Length < HeaderSize)
+            throw Damaged("it is too short");
+        ulong first = BinaryPrimitives.ReadUInt64LittleEndian(table), second = BinaryPrimitives.ReadUInt64LittleEndian(table[8..]);
+        int starts = (int)(first & 0xFFFFFF) + 1, patterns = (int)(first >> 28) & 0xF, units = (int)(first >> 32) & 0xFFFFFF;
+        int imageBlocks = (int)(second & 0xFFFFFF), records = (int)((second >> 24) & 0xFFFFFF) + 2;
+        Sections sections = Sections.Of(imageBlocks + patterns, starts, units, records);
+        if (starts < 2 || sections.Records > table.Length)
+            throw Damaged("its header does not fit to its size");
+
+        // The table of the starts gives the size of every part. Gaps have no blocks.
+        var places = new long[starts];
+        var isUnused = new bool[starts];
+        for (int i = 0; i < starts; i++)
+        {
+            ReadOnlySpan<byte> entry = table.Slice(sections.Starts + (i * StartSize), StartSize);
+            places[i] = BinaryPrimitives.ReadUInt32LittleEndian(entry) | ((long)entry[4] << 32);
+            isUnused[i] = entry[5] == UnusedMark;
+            if (i > 0 && places[i] < places[i - 1])
+                throw Damaged("the starts of its files are not in order");
+        }
+
+        bool isOld = false;
+        List<ProsperoNapsBlock>? blocks = null;
+        if (ReadRecords(table, sections.Records, records) is { } exact)
+            blocks = PlaceBlocks(exact, places, isUnused);
+        if (blocks is null)
+        {
+            // Up to version 2.6.0 this library wrote six more bytes in front of the records and did not round up.
+            isOld = true;
+            int recordsAt = sections.Index + (((units / UnitsPerGroup) + 1) * GroupSize) + StartSize;
+            if (ReadRecords(table, recordsAt, records) is { } old)
+                blocks = PlaceOldBlocks(old, places);
+        }
+        foreach (ProsperoNapsBlock block in blocks ?? [])
+        {
+            if (block.Pattern != ProsperoPfsShufflePattern.None && !IsKnown(table, sections.Starts - (patterns * PatternSize), patterns, block.Pattern))
+                throw Damaged($"it has blocks with the unknown pattern {(int)block.Pattern}");
+        }
+        return new ProsperoNapsTable
+        {
+            ImageBlocks = imageBlocks,
+            Starts = places,
+            Blocks = blocks ?? throw Damaged("its records do not fit to its files"),
+            IsOld = isOld,
+        };
+    }
+
+    private static InvalidDataException Damaged(string reason) => new($"The block table ({FileName}) cannot be read: {reason}.");
+
+    /// <summary>Checks that a pattern is in the table and is the one the library knows by this number.</summary>
+    private static bool IsKnown(ReadOnlySpan<byte> table, int at, int count, ProsperoPfsShufflePattern pattern)
+    {
+        int number = (int)pattern - 1;
+        if (number >= count || pattern > ProsperoPfsShufflePattern.Shuffle2626)
+            return false;
+        ReadOnlySpan<byte> entry = table.Slice(at + (number * PatternSize), PatternSize);
+        int[] fields = ProsperoPfsShuffle.Describe(pattern).Fields;
+        for (int i = 0; i < entry.Length; i++)
+        {
+            if (entry[i] != (i < fields.Length ? fields[i] : 0))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>The records of all blocks, or null when there is no list of records at this place.</summary>
+    private static List<Record>? ReadRecords(ReadOnlySpan<byte> table, int at, int count)
+    {
+        // The list starts with the position 0 and ends with a record that has only one bit besides two places.
+        if (at + ((long)count * RecordSize) > table.Length
+            || (Read(table, 0) & 0x7FFFFFFFFFFF) != PositionBit
+            || ((Read(table, count - 1) >> 18) & 3) != 2)
+            return null;
+
+        var records = new List<Record>(count);
+        long offset = 0;
+        for (int i = 0; i < count - 1; i++)
+        {
+            ulong bits = Read(table, i), next = Read(table, i + 1);
+            if ((bits & PositionBit) != 0)
             {
-                Raw = raw,
-                IsRunBase = false,
-                CoffsetStartMod256K = coffsetMod256K,
-                UoffsetStart = (uint)((lo >> 19) & 0x3FFFF),
-                ClenEvenMinus1 = (uint)((lo >> 37) & 0x1FFFF),
-                Even = (byte)((lo >> 54) & 0x1),
-                Odd = (byte)((lo >> 55) & 0x1),
-                KdePredictor = (byte)((lo >> 56) & 0x7),
-                ShuffleIdx = (byte)((lo >> 59) & 0xF),
-            };
+                // The position is a multiple of 64 KiB. The place inside of it is in the next record.
+                offset = ((long)((bits >> 19) & 0xFFFFFFE) << 15) | (long)(next & 0xFFFF);
+                continue;
+            }
+            int packedSize = (int)((next - bits) & UnitMask);
+            if (packedSize == 0)
+                packedSize = UnitSize;
+            records.Add(new Record(offset, packedSize, bits, (ProsperoPfsShufflePattern)(table[at + (i * RecordSize) + 8] >> 4)));
+            offset += packedSize;
         }
+        return records;
 
-        return new NapsCblockInfoEntry
-        {
-            Raw = raw,
-            IsRunBase = true,
-            CoffsetEndMod256K = coffsetMod256K,
-            TweakIdxStart = (uint)((lo >> 19) & 0xFFFFFFF),
-            KeyTableIdx = (byte)((lo >> 47) & 0x3),
-            CoffsetStart256K = (uint)(((lo >> 49) & 0x7FFF) | ((hi & 0x1FF) << 15)),
-        };
+        ulong Read(ReadOnlySpan<byte> data, int number) => BinaryPrimitives.ReadUInt64LittleEndian(data[(at + (number * RecordSize))..]);
     }
 
-    // ---- Top-level parse --------------------------------------------------------------------------
-
-    /// <summary>
-    /// Parse a full <c>naps_pkg_layout.dat</c> blob using counts decoded from its header. The header
-    /// packing and every section decoder round-trip losslessly.
-    /// </summary>
-    public static NapsLayoutDocument Parse(ReadOnlySpan<byte> blob)
+    /// <summary>Cuts every part of the image into blocks. Null when the records do not fit to them.</summary>
+    private static List<ProsperoNapsBlock>? PlaceBlocks(List<Record> records, long[] places, bool[] isUnused)
     {
-        NapsLayoutCounts counts = DecodeHeader(blob);
-        // The fidx count is package-dependent (padding/metadata pseudo-entries), so derive it from the exact
-        // blob length rather than assuming NumFiles+1 (which only holds for some packages, e.g. DebugSettings).
-        int fidxCount = DeriveFidxEntryCount(counts, blob.Length);
-        return Parse(blob, counts, fidxCount);
+        var blocks = new List<ProsperoNapsBlock>(records.Count);
+        for (int i = 0; i < places.Length - 1; i++)
+        {
+            if (isUnused[i])
+                continue;
+            for (long at = places[i]; at < places[i + 1]; at += UnitSize)
+            {
+                if (blocks.Count == records.Count)
+                    return null;
+                Record record = records[blocks.Count];
+                int size = (int)Math.Min(UnitSize, places[i + 1] - at);
+                if (record.PlaceInUnit != (at & (long)UnitMask) || record.PackedSize > size)
+                    return null;
+                blocks.Add(record.At(at, size));
+            }
+        }
+        return blocks.Count == records.Count ? blocks : null;
     }
 
     /// <summary>
-    /// Parse a full <c>naps_pkg_layout.dat</c> blob using explicitly supplied counts (e.g. from the
-    /// supplied metric data). The section split uses only the fixed strides, so it is exact.
+    /// The blocks of an old table. Modules have a record for every 256 KiB, all other files have only one. The
+    /// blocks of larger files are only known when the next record shows that nothing in them is packed. They are
+    /// left out otherwise.
     /// </summary>
-    public static NapsLayoutDocument Parse(ReadOnlySpan<byte> blob, NapsLayoutCounts counts)
-        => Parse(blob, counts, counts.NumFileOffsetEntries);
-
-    /// <summary>
-    /// Parse with an explicit fidx entry count (see <see cref="SectionMap(NapsLayoutCounts, int)"/>).
-    /// </summary>
-    public static NapsLayoutDocument Parse(ReadOnlySpan<byte> blob, NapsLayoutCounts counts, int fidxEntryCount)
+    private static List<ProsperoNapsBlock>? PlaceOldBlocks(List<Record> records, long[] places)
     {
-        NapsSectionMap map = SectionMap(counts, fidxEntryCount);
-        if (blob.Length < map.TotalSize)
-            throw new ArgumentException(
-                $"NAPS blob is {blob.Length} bytes but the counts require {map.TotalSize}.", nameof(blob));
+        long tables = places[^2], end = places[^1];
+        int tableBlocks = (int)((end - tables + UnitSize - 1) / UnitSize), next = 0;
+        if (tableBlocks <= 0 || records.Count < tableBlocks)
+            return null;
 
-        var outerBlocks = SliceRaw(blob, map.OuterBlockDigest);
-        var shuffles = SliceRaw(blob, map.ShufflePattern);
-
-        var fileOffsets = new List<NapsFileOffsetEntry>(map.UncompressedOffsetStartByFileIdx.Count);
-        for (int i = 0; i < map.UncompressedOffsetStartByFileIdx.Count; i++)
-            fileOffsets.Add(DecodeFileOffsetEntry(EntrySpan(blob, map.UncompressedOffsetStartByFileIdx, i)));
-
-        var u2c = new List<NapsU2cEntry>(map.CblockInfoOffsetByUblockIdxCompressed.Count);
-        for (int i = 0; i < map.CblockInfoOffsetByUblockIdxCompressed.Count; i++)
-            u2c.Add(DecodeU2cEntry(EntrySpan(blob, map.CblockInfoOffsetByUblockIdxCompressed, i)));
-
-        var cblockInfos = new List<NapsCblockInfoEntry>(map.CblockInfo.Count);
-        for (int i = 0; i < map.CblockInfo.Count; i++)
-            cblockInfos.Add(DecodeCblockInfoEntry(EntrySpan(blob, map.CblockInfo, i)));
-
-        return new NapsLayoutDocument
+        var blocks = new List<ProsperoNapsBlock>(records.Count);
+        for (int i = 0; i < places.Length - 3; i++)
         {
-            Counts = counts,
-            Map = map,
-            OuterBlockDigests = outerBlocks,
-            ShufflePatterns = shuffles,
-            FileOffsets = fileOffsets,
-            CblockInfoOffsetByUblock = u2c,
-            CblockInfos = cblockInfos,
-        };
+            long at = places[i], size = places[i + 1] - at;
+            if (size == 0)
+            {
+                // Empty files have a record here, too.
+                next++;
+                continue;
+            }
+            if (next + 1 >= records.Count)
+                return null;
+            Record record = records[next];
+            bool isSplit = size > UnitSize && record.PackedSize == UnitSize && record.FirstKind == ProsperoHalfKind.Independent
+                && record.SecondKind == ProsperoHalfKind.Independent;
+            int count = isSplit ? (int)((size + UnitSize - 1) / UnitSize) : 1;
+            if (next + count >= records.Count)
+                return null;
+
+            if (size <= UnitSize)
+            {
+                blocks.Add(record.At(at, (int)size) with { PackedSize = (int)Math.Min(record.PackedSize, size) });
+            }
+            else if (isSplit || records[next + 1].Offset - record.Offset >= size)
+            {
+                for (long done = 0; done < size; done += UnitSize)
+                {
+                    int part = (int)Math.Min(UnitSize, size - done);
+                    blocks.Add(new ProsperoNapsBlock(record.Offset + done, part, at + done, part, Math.Min(part, ProsperoBlockCodec.HalfSize),
+                        ProsperoHalfKind.Independent, part > ProsperoBlockCodec.HalfSize ? ProsperoHalfKind.Independent : ProsperoHalfKind.None));
+                }
+            }
+            next += count;
+        }
+
+        // The tables are the last blocks. Between them and the files are only blocks of the empty area.
+        for (int i = 0; i < tableBlocks; i++)
+        {
+            long at = tables + ((long)i * UnitSize);
+            blocks.Add(records[records.Count - tableBlocks + i].At(at, (int)Math.Min(UnitSize, end - at)));
+        }
+        return blocks;
     }
-
-    // ---- Top-level serializer ---------------------------------------------------------------------
-
-    /// <summary>
-    /// Default zero-pad alignment of the serialized blob. A <c>naps_pkg_layout.dat</c>
-    /// has 533 bytes of section content padded up to 544 (a multiple of
-    /// both 16 and 32); 16 is used as the default. Pass <c>1</c> to emit
-    /// the unpadded section content only.
-    /// </summary>
-    public const int DefaultAlignment = 16;
-
-    /// <summary>
-    /// Serialize a <see cref="NapsLayoutDocument"/> back into a <c>naps_pkg_layout.dat</c> blob.
-    /// This is the inverse of <see cref="Parse(ReadOnlySpan{byte}, NapsLayoutCounts)"/>:
-    /// <c>BuildLayout(Parse(x)) == x</c> for every byte, including the trailing zero pad.
-    /// The section content is emitted in the fixed on-disk order
-    /// (header, outer-block digests, shuffle patterns, fidx, u2c, CblockInfo) using the
-    /// per-field encoders, then zero-padded to <paramref name="alignment"/>.
-    /// </summary>
-    /// <param name="document">The layout to serialize. Its <see cref="NapsLayoutDocument.Counts"/> must
-    /// agree with the lengths of its section lists.</param>
-    /// <param name="alignment">Byte alignment for the trailing zero pad (default <see cref="DefaultAlignment"/>).
-    /// Values &lt;= 1 emit the unpadded content.</param>
-    /// <returns>The serialized blob.</returns>
-    public static byte[] BuildLayout(NapsLayoutDocument document, int alignment = DefaultAlignment)
-    {
-        ArgumentNullException.ThrowIfNull(document);
-        NapsLayoutCounts counts = document.Counts;
-
-        if (document.OuterBlockDigests.Count != counts.NumOuterBlocks)
-            throw new ArgumentException($"OuterBlockDigests count {document.OuterBlockDigests.Count} != NumOuterBlocks {counts.NumOuterBlocks}.", nameof(document));
-        if (document.ShufflePatterns.Count != counts.NumShufflePatterns)
-            throw new ArgumentException($"ShufflePatterns count {document.ShufflePatterns.Count} != NumShufflePatterns {counts.NumShufflePatterns}.", nameof(document));
-        if (document.FileOffsets.Count < 1)
-            throw new ArgumentException("FileOffsets must have at least one entry.", nameof(document));
-        if (document.CblockInfoOffsetByUblock.Count != counts.NumU2cEntries)
-            throw new ArgumentException($"u2c count {document.CblockInfoOffsetByUblock.Count} != NumU2cEntries {counts.NumU2cEntries}.", nameof(document));
-        if (document.CblockInfos.Count != counts.NumCblockInfo)
-            throw new ArgumentException($"CblockInfos count {document.CblockInfos.Count} != NumCblockInfo {counts.NumCblockInfo}.", nameof(document));
-
-        // The fidx count is package-dependent (padding/metadata pseudo-entries), so lay the sections out for the
-        // document's ACTUAL FileOffsets count rather than the fixed NumFiles+1.
-        NapsSectionMap map = SectionMap(counts, document.FileOffsets.Count);
-        long content = map.TotalSize;
-        long total = alignment > 1 ? (content + alignment - 1) / alignment * alignment : content;
-
-        var blob = new byte[total];
-        var span = blob.AsSpan();
-
-        EncodeHeader(counts).CopyTo(span);
-        int pos = HeaderSize;
-
-        foreach (byte[] digest in document.OuterBlockDigests)
-        {
-            if (digest.Length != OuterBlockDigestStride)
-                throw new ArgumentException($"outer-block digest must be {OuterBlockDigestStride} bytes.", nameof(document));
-            digest.CopyTo(span.Slice(pos, OuterBlockDigestStride));
-            pos += OuterBlockDigestStride;
-        }
-
-        foreach (byte[] shuffle in document.ShufflePatterns)
-        {
-            if (shuffle.Length != ShufflePatternStride)
-                throw new ArgumentException($"shuffle pattern must be {ShufflePatternStride} bytes.", nameof(document));
-            shuffle.CopyTo(span.Slice(pos, ShufflePatternStride));
-            pos += ShufflePatternStride;
-        }
-
-        foreach (NapsFileOffsetEntry entry in document.FileOffsets)
-        {
-            EncodeFileOffsetEntry(entry).CopyTo(span.Slice(pos, FileOffsetStride));
-            pos += FileOffsetStride;
-        }
-
-        foreach (NapsU2cEntry entry in document.CblockInfoOffsetByUblock)
-        {
-            EncodeU2cEntry(entry).CopyTo(span.Slice(pos, U2cStride));
-            pos += U2cStride;
-        }
-
-        foreach (NapsCblockInfoEntry entry in document.CblockInfos)
-        {
-            EncodeCblockInfoEntry(entry).CopyTo(span.Slice(pos, CblockInfoStride));
-            pos += CblockInfoStride;
-        }
-
-        return blob;
-    }
-
-    private static ReadOnlySpan<byte> EntrySpan(ReadOnlySpan<byte> blob, NapsSection section, int index)
-        => blob.Slice((int)section.Offset + index * section.Stride, section.Stride);
-
-    private static List<byte[]> SliceRaw(ReadOnlySpan<byte> blob, NapsSection section)
-    {
-        var list = new List<byte[]>(section.Count);
-        for (int i = 0; i < section.Count; i++)
-        {
-            var entry = new byte[section.Stride];
-            blob.Slice((int)section.Offset + i * section.Stride, section.Stride).CopyTo(entry);
-            list.Add(entry);
-        }
-        return list;
-    }
-
-    /// <summary>
-    /// Encode a CblockInfo entry from the model fields (inverse of <see cref="DecodeCblockInfoEntry"/>).
-    /// The round-trip re-encodes every CblockInfo record exactly.
-    /// </summary>
-    public static byte[] EncodeCblockInfoEntry(NapsCblockInfoEntry entry)
-    {
-        ulong lo = (entry.IsRunBase ? entry.CoffsetEndMod256K : entry.CoffsetStartMod256K) & 0x3FFFF;
-        ulong hi;
-        if (!entry.IsRunBase)
-        {
-            lo |= (ulong)(entry.UoffsetStart & 0x3FFFF) << 19;
-            lo |= (ulong)(entry.ClenEvenMinus1 & 0x1FFFF) << 37;
-            lo |= (ulong)(entry.Even & 0x1) << 54;
-            lo |= (ulong)(entry.Odd & 0x1) << 55;
-            lo |= (ulong)(entry.KdePredictor & 0x7) << 56;
-            lo |= (ulong)(entry.ShuffleIdx & 0xF) << 59;
-            hi = 0;
-        }
-        else
-        {
-            lo |= 1UL << 18; // m_isRunBase
-            lo |= (ulong)(entry.TweakIdxStart & 0xFFFFFFF) << 19;
-            lo |= (ulong)(entry.KeyTableIdx & 0x3) << 47;
-            lo |= (ulong)(entry.CoffsetStart256K & 0x7FFF) << 49;
-            hi = (entry.CoffsetStart256K >> 15) & 0x1FF;
-        }
-
-        var buffer = new byte[CblockInfoStride];
-        for (int i = 0; i < 8; i++)
-            buffer[i] = (byte)(lo >> (8 * i));
-        buffer[8] = (byte)hi;
-        return buffer;
-    }
-
 }

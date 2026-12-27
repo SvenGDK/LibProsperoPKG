@@ -1,52 +1,40 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Generators for the PS5 PlayGo / about helper files added during PKG building. These generators
-// ensure the produced inner PFS carries the full expected file set.
+// Makes the PlayGo files of a package and has the library right.sprx, which is the same in every package.
 //
-// The PS5 PlayGo "chunk" file uses the 'plgx' container (version 0x1000). For the single-image / single-chunk /
-// single-scenario system-application profile that these system packages use, every byte is
-// constant except the 36-char content id (at 0x40) and the two manifest-chunk size words
-// (at 0x148 / 0x158), which describe the chunk data layout and are supplied by the builder.
-
+// playgo-chunk.dat of an application has one chunk with two parts: the files, and the tables of the file system. Only
+// the content ID and the two sizes differ between packages. Additional content has no labels, and a package without
+// data has only one part.
 #nullable enable
+using LibProsperoPkg.PFS;
 using LibProsperoPkg.Util;
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 
 namespace LibProsperoPkg.PlayGo;
 
-/// <summary>
-/// Generators for the PS5 PlayGo / "about" files added during PKG building. See the file header
-/// for the layouts and the boundary.
-/// </summary>
+/// <summary>Makes the PlayGo files of a package. See the file header.</summary>
 public static class ProsperoPlayGo
 {
-    /// <summary>The fixed size of a PS5 <c>playgo-chunk.dat</c> for the single-chunk profile.</summary>
-    public const int ChunkDatSize = 0x1A0; // 416
+    /// <summary>The size of <c>playgo-chunk.dat</c> with one chunk of two parts.</summary>
+    public const int ChunkDatSize = 0x1A0;
 
-    /// <summary>The fixed size of a PS5 <c>playgo-ficm.dat</c> header (per-file array follows).</summary>
-    public const int FicmHeaderSize = 0x10; // 16
+    /// <summary>The size of the header of <c>playgo-ficm.dat</c>.</summary>
+    public const int FicmHeaderSize = 0x10;
 
     private const string RightSprxResource = "LibProsperoPkg.PlayGo.Data.right.sprx";
 
-    /// <summary>The PlayGo CRC block size: the finalized mount image is reduced in 64KiB blocks.</summary>
+    /// <summary>There is a checksum for so many bytes of the package.</summary>
     public const int ChunkCrcBlockSize = 0x10000;
 
-    /// <summary>
-    /// Builds the PS5 <c>sce_suppl/config/&lt;content-id&gt;/playgo-chunk.crc</c> by reducing the
-    /// finalized mount image with CRC-32C (Castagnoli) in 64KiB blocks and serialising each block's
-    /// checksum as a little-endian uint32, in block order. The <paramref name="finalizedMountImage"/>
-    /// is the FIH+PFS+SC region that precedes the SI segment (i.e. everything from offset 0 up to the
-    /// SI archive); a finalized
-    /// mount image is always a whole number of 64KiB blocks, but a trailing partial block (if any)
-    /// is reduced over its actual length.
-    /// </summary>
-    /// <param name="finalizedMountImage">The finalized mount image bytes (FIH header + PFS image + embedded CNT).</param>
-    /// <returns>The <c>playgo-chunk.crc</c> payload: 4 bytes per 64KiB block.</returns>
+    /// <summary>Makes <c>playgo-chunk.crc</c>: a CRC-32C for every 64 KiB, 4 bytes each.</summary>
+    /// <param name="finalizedMountImage">The package without the installation data at its end.</param>
     public static byte[] BuildChunkCrc(ReadOnlySpan<byte> finalizedMountImage)
     {
         if (finalizedMountImage.Length == 0)
@@ -64,25 +52,39 @@ public static class ProsperoPlayGo
         return crc;
     }
 
-    /// <summary>
-    /// Builds the PS5 <c>sce_sys/playgo-chunk.dat</c> (<c>plgx</c> container, version 0x1000) for the
-    /// single-image / single-chunk / single-scenario profile used by PS5 system applications.
-    /// </summary>
-    /// <param name="contentId">The 36-character content id stamped at offset 0x40.</param>
-    /// <param name="mchunk0Size">
-    /// Size of the first mchunk region (word at 0x148), covering the block-aligned inner image.
-    /// </param>
-    /// <param name="mchunk1Size">
-    /// Size of the second mchunk region (word at 0x158), covering the remainder of the mount image.
-    /// </param>
-    /// <returns>The 416-byte <c>playgo-chunk.dat</c> payload.</returns>
-    public static byte[] BuildChunkDat(string contentId, ulong mchunk0Size = 0, ulong mchunk1Size = 0)
+    /// <summary>Makes <c>playgo-chunk.crc</c> from a stream, so that a large package does not have to be in memory.</summary>
+    /// <param name="finalizedMountImage">The package without the installation data at its end. It is read from the current position on.</param>
+    public static byte[] BuildChunkCrc(Stream finalizedMountImage)
+    {
+        ArgumentNullException.ThrowIfNull(finalizedMountImage);
+        using var checksums = new MemoryStream();
+        byte[] block = new byte[ChunkCrcBlockSize];
+        for (int size; (size = finalizedMountImage.ReadAtLeast(block, block.Length, throwOnEndOfStream: false)) > 0;)
+            checksums.Write(BuildChunkCrc(block.AsSpan(0, size)));
+        return checksums.ToArray();
+    }
+
+    /// <summary>Makes <c>sce_sys/playgo-chunk.dat</c> with one chunk and one scenario.</summary>
+    /// <param name="contentId">The content ID with 36 characters.</param>
+    /// <param name="mchunk0Size">Size of the first part: the files of the inner image and the first 64 KiB of its tables.</param>
+    /// <param name="mchunk1Size">Size of the second part: everything behind it. An image without data has only the first part, and this value is 0.</param>
+    /// <param name="hasLabels">False for additional content, which has no names for the chunk and the scenario.</param>
+    public static byte[] BuildChunkDat(string contentId, ulong mchunk0Size = 0, ulong mchunk1Size = 0, bool hasLabels = true)
     {
         ArgumentException.ThrowIfNullOrEmpty(contentId);
         if (contentId.Length != 36)
-            throw new ArgumentException("Content id must be exactly 36 characters.", nameof(contentId));
+            throw new ArgumentException("The content ID must have exactly 36 characters.", nameof(contentId));
 
-        byte[] d = new byte[ChunkDatSize];
+        // The parts together are everything in front of the container.
+        ulong[] regions = mchunk0Size > 0 && mchunk1Size == 0 ? [mchunk0Size] : [mchunk0Size, mchunk1Size];
+        // An empty label is only its terminating zero.
+        string chunkLabel = hasLabels ? "Chunk #0" : "", scenarioLabel = hasLabels ? "Scenario #0" : "";
+
+        // Offsets of the sections.
+        const int ChunkAttrs = 0x100, ChunkMchunks = 0x120, ChunkLabels = 0x130, MchunkAttrs = 0x140, MchunkAttrSize = 0x10;
+        int innerAttrs = MchunkAttrs + (regions.Length * MchunkAttrSize), scenarioAttrs = innerAttrs + 0x20, scenarioLabels = innerAttrs + 0x30;
+
+        byte[] d = new byte[scenarioLabels + 0x10];
         var s = d.AsSpan();
 
         // ---- Header (0x00 .. 0x40). ----
@@ -93,140 +95,107 @@ public static class ProsperoPlayGo
         BinaryPrimitives.WriteUInt16LittleEndian(s[0x0A..], 1);      // chunk_count
         BinaryPrimitives.WriteUInt16LittleEndian(s[0x0C..], 0);      // mchunk_count (in this profile)
         BinaryPrimitives.WriteUInt16LittleEndian(s[0x0E..], 1);      // scenario_count
-        BinaryPrimitives.WriteUInt32LittleEndian(s[0x10..], ChunkDatSize); // file_size
+        BinaryPrimitives.WriteUInt32LittleEndian(s[0x10..], (uint)d.Length); // file_size
         BinaryPrimitives.WriteUInt16LittleEndian(s[0x14..], 0);      // default_scenario_id
         BinaryPrimitives.WriteUInt16LittleEndian(s[0x16..], 1);      // attrib
         BinaryPrimitives.WriteUInt32LittleEndian(s[0x18..], 0);      // sdk_ver
         // 0x1C .. 0x40: fixed preamble.
         s[0x1E] = 0x85;                                             // layer/flags constant
-        s[0x20] = 0x02;
+        s[0x20] = (byte)regions.Length;
         s[0x24] = 0x01;
         s[0x30] = 0x11;
-        s[0x38] = 0xFF; s[0x39] = 0xFF; s[0x3A] = 0xFF; s[0x3B] = 0xFF;
-        s[0x3C] = 0xFF; s[0x3D] = 0xFF; s[0x3E] = 0xFF; s[0x3F] = 0xFF;
+        s[0x38..0x40].Fill(0xFF);
 
         // ---- Content id (0x40, 36 bytes ASCII). ----
         Encoding.ASCII.GetBytes(contentId).CopyTo(s[0x40..]);
 
         // ---- Section pointer table (0xC0): (offset, size) pairs. ----
-        WritePtr(s, 0xC0, 0x100, 0x20); // chunk_attrs
-        WritePtr(s, 0xC8, 0x120, 0x08); // chunk_mchunks
-        WritePtr(s, 0xD0, 0x130, 0x09); // chunk_labels ("Chunk #0\0")
-        WritePtr(s, 0xD8, 0x140, 0x20); // mchunk_attrs
-        WritePtr(s, 0xE0, 0x160, 0x20); // inner mchunk_attrs
-        WritePtr(s, 0xE8, 0x180, 0x02); // scenario_attrs
-        WritePtr(s, 0xF0, 0x190, 0x0C); // scenario_labels ("Scenario #0\0")
+        WritePtr(s, 0xC0, ChunkAttrs, 0x20);
+        WritePtr(s, 0xC8, ChunkMchunks, regions.Length * sizeof(uint));
+        WritePtr(s, 0xD0, ChunkLabels, chunkLabel.Length + 1);
+        WritePtr(s, 0xD8, MchunkAttrs, regions.Length * MchunkAttrSize);
+        WritePtr(s, 0xE0, innerAttrs, 0x20);
+        WritePtr(s, 0xE8, scenarioAttrs, 0x02);
+        WritePtr(s, 0xF0, scenarioLabels, scenarioLabel.Length + 1);
 
-        // ---- Chunk attribute (0x100). ----
-        s[0x100] = 0x80; // flag
-        s[0x102] = 0x03; // req_locus
-        s[0x104] = 0x02; // mchunk_count for the chunk
-        s[0x108] = 0x11; // language/attr constant
-        // language_mask: all-languages (0xFFFFFFFFFFFFFFFF) at 0x110.
-        BinaryPrimitives.WriteUInt64LittleEndian(s[0x110..], ulong.MaxValue);
+        // ---- Chunk attribute. ----
+        s[ChunkAttrs] = 0x80;                         // flag
+        s[ChunkAttrs + 0x02] = 0x03;                  // req_locus
+        s[ChunkAttrs + 0x04] = (byte)regions.Length;  // mchunk_count for the chunk
+        s[ChunkAttrs + 0x08] = 0x11;                  // language/attr constant
+        // language_mask: all-languages (0xFFFFFFFFFFFFFFFF).
+        BinaryPrimitives.WriteUInt64LittleEndian(s[(ChunkAttrs + 0x10)..], ulong.MaxValue);
+        Encoding.ASCII.GetBytes(chunkLabel).CopyTo(s[ChunkLabels..]);
 
-        // ---- chunk_mchunks (0x120): chunk #0 references mchunk index 1. ----
-        BinaryPrimitives.WriteUInt32LittleEndian(s[0x124..], 1);
+        // ---- The numbers of the regions of the chunk, and offset and size of each region. ----
+        ulong offset = 0;
+        for (int i = 0; i < regions.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(s[(ChunkMchunks + (i * sizeof(uint)))..], (uint)i);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[(MchunkAttrs + (i * MchunkAttrSize))..], offset);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[(MchunkAttrs + (i * MchunkAttrSize) + 8)..], regions[i]);
+            offset += regions[i];
+        }
 
-        // ---- chunk_labels (0x130). ----
-        Encoding.ASCII.GetBytes("Chunk #0").CopyTo(s[0x130..]);
-
-        // ---- mchunk_attrs (0x140): two 16-byte {offset, size} entries that tile the mount
-        // image [0, cnt_offset) = FIH header block + PFS image. entry0 = {0, mchunk0Size};
-        // entry1 = {mchunk0Size, mchunk1Size}. Both sizes are non-zero and sum to the mount
-        // image length; the chunk at 0x100 references mchunk index 1, so it must be present.
-        BinaryPrimitives.WriteUInt64LittleEndian(s[0x140..], 0);
-        BinaryPrimitives.WriteUInt64LittleEndian(s[0x148..], mchunk0Size);
-        BinaryPrimitives.WriteUInt64LittleEndian(s[0x150..], mchunk0Size);
-        BinaryPrimitives.WriteUInt64LittleEndian(s[0x158..], mchunk1Size);
-
-        // ---- inner mchunk_attrs (0x160): {0x21, 0} then a constant {1,1} marker at 0x174. ----
-        BinaryPrimitives.WriteUInt64LittleEndian(s[0x160..], 0x21);
-        s[0x174] = 0x01;
-        s[0x176] = 0x01;
-
-        // ---- scenario_labels (0x190). ----
-        Encoding.ASCII.GetBytes("Scenario #0").CopyTo(s[0x190..]);
-
+        // ---- inner mchunk_attrs: {0x21, 0} then a constant {1,1} marker at 0x14. ----
+        BinaryPrimitives.WriteUInt64LittleEndian(s[innerAttrs..], 0x21);
+        s[innerAttrs + 0x14] = 0x01;
+        s[innerAttrs + 0x16] = 0x01;
+        Encoding.ASCII.GetBytes(scenarioLabel).CopyTo(s[scenarioLabels..]);
         return d;
     }
 
     /// <summary>
-    /// Builds the PS5 <c>sce_sys/playgo-ficm.dat</c>. The file is a 16-byte header followed by a
-    /// <paramref name="fileCount"/>-byte per-file array (zero-filled), so its
-    /// total length is <c>16 + fileCount</c>.
+    /// Builds the PS5 <c>sce_sys/playgo-ficm.dat</c>, the chunk of every file: a 16-byte header followed by
+    /// two bytes for each file. All files are in chunk 0.
     /// </summary>
-    /// <param name="fileCount">The PlayGo file/inode count stamped at 0x0C.</param>
+    /// <param name="fileCount">Number of files in the inner image, the same as in <see cref="BuildHashTable"/>.</param>
     public static byte[] BuildFicm(uint fileCount)
     {
-        // Defensive bound: the per-file array is one byte per file; a package has at most a few
-        // thousand inodes, so cap well below int.MaxValue to keep the (int) cast and allocation safe.
-        if (fileCount > 0x100000)
-            throw new ArgumentOutOfRangeException(nameof(fileCount), fileCount, "PlayGo file count is implausibly large.");
-        byte[] d = new byte[FicmHeaderSize + (int)fileCount];
+        int tableSize = checked((int)fileCount * FicmEntrySize);
+        byte[] d = new byte[FicmHeaderSize + tableSize];
         var s = d.AsSpan();
-        BinaryPrimitives.WriteUInt32LittleEndian(s[0x00..], 1);              // version
-        BinaryPrimitives.WriteUInt32LittleEndian(s[0x08..], FicmHeaderSize); // per-file array offset
-        BinaryPrimitives.WriteUInt32LittleEndian(s[0x0C..], fileCount);      // file/inode count
+        BinaryPrimitives.WriteUInt32LittleEndian(s[0x00..], 1);               // version
+        BinaryPrimitives.WriteUInt32LittleEndian(s[0x08..], FicmHeaderSize);  // table offset
+        BinaryPrimitives.WriteUInt32LittleEndian(s[0x0C..], (uint)tableSize); // table size
         return d;
     }
 
-    /// <summary>The fixed size of the <c>playgo-hash-table.dat</c> header + 16-byte prefix
-    /// (the per-chunk constant table follows at this offset).</summary>
+    /// <summary>The size of the number of a chunk in <c>playgo-ficm.dat</c>.</summary>
+    public const int FicmEntrySize = 2;
+
+    /// <summary>The fixed size of the <c>playgo-hash-table.dat</c> header (the table follows at this offset).</summary>
     public const int HashTableTableOffset = 0x38;
 
-    // The playgo-hash-table.dat payload is content-INDEPENDENT: the 16-byte prefix and every
-    // 8-byte per-chunk table entry are fixed table constants,
-    // not a hash of this package's content. The first five entries below cover the whole observed
-    // debug profile (chunk counts 4 and 5); higher counts are extremely unusual for the
-    // single-chunk system-application packages this path targets, and can be extended if ever
-    // required.
-    private static ReadOnlySpan<byte> HashTablePrefix =>
-        [0x51, 0x4F, 0xA2, 0x26, 0xAB, 0x8A, 0xCA, 0x92, 0x4D, 0xC4, 0x1B, 0xA4, 0x61, 0xB7, 0xBB, 0x09];
-
-    private static readonly byte[][] HashTableEntries =
-    [
-        [0x8E, 0x54, 0xCB, 0x4D, 0x4A, 0xF6, 0x30, 0x0E],
-        [0xF2, 0xBF, 0xF6, 0x27, 0xB9, 0x8F, 0x88, 0x53],
-        [0xCB, 0xDC, 0xC6, 0x3E, 0xEC, 0xB3, 0xC4, 0xAE],
-        [0x0B, 0xF4, 0xE9, 0xC5, 0xDA, 0xF8, 0xC9, 0xAE],
-        [0x4C, 0xF7, 0x0C, 0x08, 0x17, 0x4D, 0xCB, 0xD3],
-    ];
+    /// <summary>The size of one hash in <c>playgo-hash-table.dat</c>.</summary>
+    public const int HashTableEntrySize = 8;
 
     /// <summary>
-    /// Builds the PS5 <c>sce_sys/playgo-hash-table.dat</c> (CNT entry id <c>0x2010</c>). The file is a
-    /// 0x28-byte header, a 16-byte constant prefix, then a <paramref name="chunkCount"/>-entry constant
-    /// table (8 bytes each), so its total length is <c>0x38 + chunkCount * 8</c>. The number of
-    /// hash-table chunks is half the PlayGo file/inode count stamped in <c>playgo-ficm.dat</c>
-    /// (ficm 8 -&gt; 4 chunks, ficm 10 -&gt; 5 chunks).
+    /// Builds the PS5 <c>sce_sys/playgo-hash-table.dat</c>: the sorted hashes of the paths of all files. They
+    /// are the same hashes as in the path tables of the inner image.
     /// </summary>
-    /// <param name="chunkCount">The hash-table chunk count (= <c>ficmFileCount / 2</c>).</param>
-    public static byte[] BuildHashTable(uint chunkCount)
+    /// <param name="paths">
+    /// The paths of all files in the inner image from the root of the application, for example
+    /// <c>sce_sys/keystone</c>.
+    /// </param>
+    public static byte[] BuildHashTable(IEnumerable<string> paths)
     {
-        if (chunkCount > 0x10000)
-            throw new ArgumentOutOfRangeException(nameof(chunkCount), chunkCount, "PlayGo hash-table chunk count is implausibly large.");
-        int tableSize = (int)chunkCount * HashTableEntrySize;
+        ArgumentNullException.ThrowIfNull(paths);
+        ulong[] hashes = [.. paths.Select(ProsperoPs5FlatPathTable.HashPath).Order()];
+        int tableSize = checked(hashes.Length * HashTableEntrySize);
         byte[] d = new byte[HashTableTableOffset + tableSize];
         var s = d.AsSpan();
         BinaryPrimitives.WriteUInt32LittleEndian(s[0x00..], 1);                          // version
         BinaryPrimitives.WriteUInt32LittleEndian(s[0x04..], 0x08000000);                 // const flags
         BinaryPrimitives.WriteUInt32LittleEndian(s[0x08..], HashTableTableOffset);       // table offset
         BinaryPrimitives.WriteUInt32LittleEndian(s[0x0C..], (uint)tableSize);            // table size
-        new byte[] { 0x7F, (byte)'F', (byte)'L', (byte)'T' }.CopyTo(s[0x18..]);          // "\x7FFLT" magic
-        BinaryPrimitives.WriteUInt32LittleEndian(s[0x24..], chunkCount);                 // chunk count
-        HashTablePrefix.CopyTo(s[0x28..]);                                               // 16-byte const prefix
-        for (int i = 0; i < chunkCount; i++)
-        {
-            // These constants cover chunk indices 0..4; for the rare higher counts repeat the last
-            // known constant (deterministic, self-consistent).
-            byte[] entry = HashTableEntries[Math.Min(i, HashTableEntries.Length - 1)];
-            entry.CopyTo(s[(HashTableTableOffset + i * HashTableEntrySize)..]);
-        }
+        "\u007FFLT"u8.CopyTo(s[0x18..]);                                                 // magic
+        BinaryPrimitives.WriteUInt32LittleEndian(s[0x24..], (uint)hashes.Length);        // number of hashes
+        ProsperoPs5FlatPathTable.HeaderSeed.CopyTo(s[0x28..]);                           // seed of the hashes
+        for (int i = 0; i < hashes.Length; i++)
+            BinaryPrimitives.WriteUInt64LittleEndian(s[(HashTableTableOffset + (i * HashTableEntrySize))..], hashes[i]);
         return d;
     }
-
-    /// <summary>The size of one <c>playgo-hash-table.dat</c> per-chunk table entry.</summary>
-    public const int HashTableEntrySize = 8;
 
     /// <summary>
     /// The fixed PS5 debug rights module embedded in every debug package, or <c>null</c> when the
@@ -242,9 +211,9 @@ public static class ProsperoPlayGo
         return ms.ToArray();
     }
 
-    private static void WritePtr(Span<byte> s, int at, uint offset, uint size)
+    private static void WritePtr(Span<byte> s, int at, int offset, int size)
     {
-        BinaryPrimitives.WriteUInt32LittleEndian(s[at..], offset);
-        BinaryPrimitives.WriteUInt32LittleEndian(s[(at + 4)..], size);
+        BinaryPrimitives.WriteInt32LittleEndian(s[at..], offset);
+        BinaryPrimitives.WriteInt32LittleEndian(s[(at + 4)..], size);
     }
 }

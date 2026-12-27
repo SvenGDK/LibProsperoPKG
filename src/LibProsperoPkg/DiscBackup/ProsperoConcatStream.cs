@@ -1,9 +1,7 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// A read-only, seekable stream that presents an ordered set of source-stream windows as one
-// contiguous stream. Used to reassemble a split disc-backup package (app_0.pkg + app_sc.pkg + ...)
-// on the fly without materialising a multi-gigabyte temp file.
+// Several files as one stream. A backup in pieces can be read without joining it first.
 
 using System;
 using System.Collections.Generic;
@@ -11,12 +9,7 @@ using System.IO;
 
 namespace LibProsperoPkg.DiscBackup;
 
-/// <summary>
-/// Presents a sequence of <c>(source, offset, length)</c> windows as a single contiguous,
-/// read-only, seekable stream. A read never crosses a segment boundary in one call (callers
-/// that need a fixed count should loop, e.g. via <see cref="Stream.CopyTo(Stream)"/> or a
-/// read-exactly helper).
-/// </summary>
+/// <summary>Parts of streams, one after the other. It can only be read.</summary>
 public sealed class ProsperoConcatStream : Stream
 {
     private sealed class Segment
@@ -51,12 +44,10 @@ public sealed class ProsperoConcatStream : Stream
         set => Seek(value, SeekOrigin.Begin);
     }
 
-    /// <summary>
-    /// Builds a concatenation of the supplied windows, in the order given. When
-    /// <paramref name="ownsSources"/> is <see langword="true"/> the source streams are disposed
-    /// with this stream.
-    /// </summary>
-    /// <exception cref="ArgumentException">No segments were supplied.</exception>
+    /// <summary>Joins parts of streams.</summary>
+    /// <param name="segments">The parts in their order.</param>
+    /// <param name="ownsSources">True to close the streams together with this one.</param>
+    /// <exception cref="ArgumentException">There are no parts, or a stream cannot go to another place.</exception>
     public ProsperoConcatStream(IEnumerable<(Stream source, long offset, long length)> segments, bool ownsSources = false)
     {
         ArgumentNullException.ThrowIfNull(segments);
@@ -68,10 +59,9 @@ public sealed class ProsperoConcatStream : Stream
             ArgumentNullException.ThrowIfNull(source);
             ArgumentOutOfRangeException.ThrowIfNegative(offset);
             ArgumentOutOfRangeException.ThrowIfNegative(length);
-            // Every read seeks its backing source by absolute position, so a non-seekable source cannot
-            // back a segment. Reject it here rather than failing on the first read.
+            // Every read goes to a place in the stream.
             if (!source.CanSeek)
-                throw new ArgumentException("Concat-stream sources must be seekable.", nameof(segments));
+                throw new ArgumentException("The parts must be files or other streams that can be read at every place.", nameof(segments));
 
             list.Add(new Segment
             {
@@ -84,7 +74,7 @@ public sealed class ProsperoConcatStream : Stream
         }
 
         if (list.Count == 0)
-            throw new ArgumentException("At least one segment is required.", nameof(segments));
+            throw new ArgumentException("At least one part is needed.", nameof(segments));
 
         _segments = [.. list];
         _ownsSources = ownsSources;
@@ -98,7 +88,7 @@ public sealed class ProsperoConcatStream : Stream
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         if (offset + count > buffer.Length)
-            throw new ArgumentException("The buffer is too small for the requested range.");
+            throw new ArgumentException("The buffer is too small.");
         return Read(buffer.AsSpan(offset, count));
     }
 
@@ -132,7 +122,7 @@ public sealed class ProsperoConcatStream : Stream
             _ => throw new ArgumentOutOfRangeException(nameof(origin)),
         };
         if (target < 0)
-            throw new IOException("Cannot seek before the start of the stream.");
+            throw new IOException("There is nothing in front of the start.");
         _position = target;
         return _position;
     }
@@ -154,7 +144,6 @@ public sealed class ProsperoConcatStream : Stream
     /// <inheritdoc/>
     public override void Flush()
     {
-        // Read-only stream: nothing to flush.
     }
 
     /// <inheritdoc/>

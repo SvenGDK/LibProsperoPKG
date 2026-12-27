@@ -1,12 +1,8 @@
-name: Native library (macOS)
+name: C library (macOS)
 
-# Builds the LibProsperoPkg shared library (.dylib) with NativeAOT for osx-x64 and
-# osx-arm64. The AOT and shared-library settings are injected into the project at build
-# time; the committed project is never modified. Each architecture builds on its own runner
-# (Intel and Apple Silicon), so no cross-compilation toolchain is required. After the build
-# the workflow verifies the exported symbol table and packages the library, header, license
-# text and a checksum manifest as an artifact. The workflow also publishes the desktop GUI
-# application for the same architecture into a separate GUI folder within the artifact.
+# Builds the library for C (.dylib) for osx-arm64. The settings for it and the file with the C functions are only added
+# to the project while this workflow runs. At the end it checks that all functions are there and packs the library with
+# its header, the license and checksums.
 
 on:
   workflow_dispatch:
@@ -43,7 +39,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Inject AOT settings and export surface
+      - name: Prepare the project
         shell: pwsh
         run: |
           $csproj = $env:PROJECT
@@ -60,10 +56,10 @@ jobs:
             exit 1
           }
 
-      - name: Publish shared library
+      - name: Build the library
         run: dotnet publish "$PROJECT" -c Release -r ${{ matrix.rid }} --nologo
 
-      - name: Stage artifacts
+      - name: Collect the files
         shell: pwsh
         run: |
           $pub = Join-Path $env:PROJECT_DIR "bin/Release/net10.0/${{ matrix.rid }}/publish"
@@ -79,7 +75,7 @@ jobs:
           Copy-Item $env:LICENSE_FILE artifacts
           Copy-Item $env:NOTICE_FILE artifacts
 
-      - name: Verify exported symbols
+      - name: Check the functions
         shell: bash
         run: |
           lib=$(ls artifacts/*LibProsperoPkg.dylib 2>/dev/null | head -n 1)

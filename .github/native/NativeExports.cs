@@ -1,26 +1,17 @@
-// C ABI surface for the shared-library builds.
+// The functions of the library for C, see libprosperopkg.h.
 //
-// This file is NOT part of the normal managed build. It lives outside the project
-// directory so the SDK never compiles it into the class library or its package. The
-// build workflows copy it into the project directory and enable shared-library
-// output before publishing, so the exported entry points only exist in the .so/.dylib
-// artifacts.
+// This file does not belong to the normal build. The workflows copy it into the project before they build the shared
+// library (.so or .dylib).
 //
-// Every export uses UnmanagedCallersOnly so the compiler emits a plain C symbol.
-// Strings cross the boundary as UTF-8 (NUL-terminated `const char*`); output strings are
-// copied into caller-provided buffers, so the caller owns all memory. Enum arguments are
-// passed as 32-bit integers whose values are documented in libprosperopkg.h.
-//
-// String-output functions return the number of bytes written (excluding the terminator) on
-// success, or the negative of the required size (including the terminator) when the buffer is
-// too small, so a caller can size a buffer and retry. Status functions return 0 on success and
-// a negative value on failure; call lpp_last_error for a description. Struct-output functions
-// fill a caller-provided struct (fixed char arrays inside are UTF-8 and NUL-terminated) and
-// return 0 on success or a negative value on failure.
+// All texts are UTF-8 with a zero at the end. The caller gives the buffers and owns all memory. Functions that return text give
+// the number of written bytes without the zero. When the buffer is too small they return the needed size with the zero as
+// a negative number. All other functions return 0 or a positive number, and a negative one after an error. lpp_last_error
+// then has the message.
 
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using LibProsperoPkg;
@@ -37,26 +28,18 @@ using LibProsperoPkg.PlayGo;
 
 namespace LibProsperoPkg.Native;
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_build_options</c> struct. Passed by pointer to
-/// <see cref="NativeExports.BuildPackageEx"/>. The layout must match libprosperopkg.h exactly:
-/// ten 32-bit integers, three 64-bit integers, the UTF-8 string pointers, then a trailing
-/// 32-bit integer. Fields are only appended, so an older caller's <c>StructSize</c> guards
-/// access to newer trailing fields.
-/// </summary>
+/// <summary>The struct <c>lpp_build_options</c> for <see cref="NativeExports.BuildPackageEx"/>. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppBuildOptions
 {
     public int StructSize;
     public int Mode;
     public int OutputFormat;
-    public int InnerCompression;
     public int ApplicationType;
     public int ContentBadgeType;   // negative to omit
     public int GenerateParamJson;  // 0/1
-    public int CompressInnerImage; // 0/1
-    public int FakeSignSelf;       // 0/1
     public int HasAuthorityId;     // 0/1
+    public int Reserved;
 
     public ulong AppVersion;
     public ulong FirmwareVersion;
@@ -69,16 +52,10 @@ internal unsafe struct LppBuildOptions
     public byte* Title;
     public byte* TitleId;
     public byte* Version;
-    public byte* ApplicationDrmType;
-
-    public int LicenseFree;        // 0/1 (DRM/license-free debug package: fake-sign + free bucket)
+    public byte* EntitlementKey;
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_npdrm_content_info</c> struct filled by
-/// <see cref="NativeExports.ReadNpDrmContentInfo"/>. Fixed char arrays are UTF-8, NUL-terminated.
-/// The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_npdrm_content_info</c>, which <see cref="NativeExports.ReadNpDrmContentInfo"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppNpDrmContentInfo
 {
@@ -95,10 +72,7 @@ internal unsafe struct LppNpDrmContentInfo
     public fixed byte TitleId[16];
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_package_info</c> struct filled by
-/// <see cref="NativeExports.InspectPackage"/>. The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_package_info</c>, which <see cref="NativeExports.InspectPackage"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppPackageInfo
 {
@@ -113,10 +87,7 @@ internal unsafe struct LppPackageInfo
     public fixed byte ContentId[64];
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_rif_summary</c> struct filled by
-/// <see cref="NativeExports.ReadRifSummary"/>. The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_rif_summary</c>, which <see cref="NativeExports.ReadRifSummary"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppRifSummary
 {
@@ -130,10 +101,7 @@ internal unsafe struct LppRifSummary
     public fixed byte ServiceId[16];
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_package_summary</c> struct filled by
-/// <see cref="NativeExports.ReadPackageSummary"/>. The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_package_summary</c>, which <see cref="NativeExports.ReadPackageSummary"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppPackageSummary
 {
@@ -153,10 +121,7 @@ internal unsafe struct LppPackageSummary
     public fixed byte ContentId[64];
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_package_entry</c> struct filled by
-/// <see cref="NativeExports.ReadPackageEntry"/>. The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_package_entry</c>, which <see cref="NativeExports.ReadPackageEntry"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppPackageEntry
 {
@@ -172,10 +137,7 @@ internal unsafe struct LppPackageEntry
     public fixed byte Name[64];
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_elf_info</c> struct filled by
-/// <see cref="NativeExports.ReadElfHeader"/>. The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_elf_info</c>, which <see cref="NativeExports.ReadElfHeader"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppElfInfo
 {
@@ -195,10 +157,7 @@ internal unsafe struct LppElfInfo
     public int IsModuleReady;    // 0/1
 }
 
-/// <summary>
-/// Blittable mirror of the C <c>lpp_launch_readiness</c> struct filled by
-/// <see cref="NativeExports.InspectLaunchReadiness"/>. The layout must match libprosperopkg.h exactly.
-/// </summary>
+/// <summary>The struct <c>lpp_launch_readiness</c>, which <see cref="NativeExports.InspectLaunchReadiness"/> fills. libprosperopkg.h has the same fields in the same order.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct LppLaunchReadiness
 {
@@ -215,12 +174,12 @@ internal unsafe struct LppLaunchReadiness
 internal static unsafe class NativeExports
 {
     // Bump when the exported surface changes in a way consumers can gate on.
-    private const int AbiVersionValue = 7;
+    private const int AbiVersionValue = 8;
 
     [ThreadStatic]
     private static string? _lastError;
 
-    private static readonly byte* VersionPtr = AllocUtf8("LibProsperoPkg 2.5.0");
+    private static readonly byte* VersionPtr = AllocUtf8($"LibProsperoPkg {typeof(ProsperoPackageBuilder).Assembly.GetName().Version!.ToString(3)}");
 
     /// <summary>Returns a pointer to a static, NUL-terminated version string.</summary>
     [UnmanagedCallersOnly(EntryPoint = "lpp_version")]
@@ -275,8 +234,8 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Builds a package from a prepared source folder. The integer arguments select the build
-    /// mode, output format and inner-image codec (values documented in libprosperopkg.h). The
+    /// Builds a fake-signed package from a prepared source folder. The integer arguments select the build
+    /// mode and the output format (values documented in libprosperopkg.h). The
     /// output path is written into <paramref name="outPath"/> as UTF-8.
     /// </summary>
     /// <returns>0 on success; a negative value on failure (call lpp_last_error for the message).</returns>
@@ -291,7 +250,7 @@ internal static unsafe class NativeExports
         byte* version,
         int mode,
         int outputFormat,
-        int innerCompression,
+        int reserved,
         byte* outPath,
         int outPathCapacity)
     {
@@ -305,7 +264,7 @@ internal static unsafe class NativeExports
                 Passcode = Fallback(Utf8ToString(passcode), new string('0', 32)),
                 Title = Utf8ToString(title) ?? "",
                 TitleId = Utf8ToString(titleId) ?? "",
-                Version = Fallback(Utf8ToString(version), "01.00"),
+                Version = Utf8ToString(version) ?? "",
                 Mode = ToEnum<ProsperoPackageMode>(mode),
                 OutputFormat = ToEnum<ProsperoOutputFormat>(outputFormat),
             };
@@ -322,10 +281,8 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Builds a package from a prepared source folder using the full option set carried by
-    /// <paramref name="options"/> (application type, fake-signing, param.json generation, inner
-    /// compression, badge and DRM overrides). The output path is written into
-    /// <paramref name="outPath"/> as UTF-8.
+    /// Builds a fake-signed package from a prepared source folder using all options in
+    /// <paramref name="options"/>. The output path is written into <paramref name="outPath"/> as UTF-8.
     /// </summary>
     /// <returns>0 on success; a negative value on failure (call lpp_last_error for the message).</returns>
     [UnmanagedCallersOnly(EntryPoint = "lpp_build_package_ex")]
@@ -339,7 +296,15 @@ internal static unsafe class NativeExports
                 return -1;
             }
 
+            // The fields of older versions have other places.
+            if (options->StructSize != sizeof(LppBuildOptions))
+            {
+                _lastError = $"struct_size is {options->StructSize}, but this version of the library needs {sizeof(LppBuildOptions)}";
+                return -1;
+            }
+
             LppBuildOptions o = *options;
+            string? key = Utf8ToString(o.EntitlementKey);
             var build = new ProsperoBuildOptions
             {
                 SourceFolder = Utf8ToString(o.SourceFolder) ?? "",
@@ -348,26 +313,16 @@ internal static unsafe class NativeExports
                 Passcode = Fallback(Utf8ToString(o.Passcode), new string('0', 32)),
                 Title = Utf8ToString(o.Title) ?? "",
                 TitleId = Utf8ToString(o.TitleId) ?? "",
-                Version = Fallback(Utf8ToString(o.Version), "01.00"),
+                Version = Utf8ToString(o.Version) ?? "",
                 Mode = ToEnum<ProsperoPackageMode>(o.Mode),
                 OutputFormat = ToEnum<ProsperoOutputFormat>(o.OutputFormat),
                 ApplicationType = ToEnum<ProsperoApplicationType>(o.ApplicationType),
                 GenerateParamJsonIfMissing = o.GenerateParamJson != 0,
-                FakeSignSelfModules = o.FakeSignSelf != 0,
+                FselfOptions = FselfOptionsFrom(o.AppVersion, o.FirmwareVersion, o.AuthorityId, o.HasAuthorityId),
+                EntitlementKey = string.IsNullOrEmpty(key) ? null : ProsperoEntitlementKey.ParseHex(key),
             };
-
-            if (o.StructSize >= sizeof(LppBuildOptions) && o.LicenseFree != 0)
-                build.LicenseFree = true;
-
-            string? drm = Utf8ToString(o.ApplicationDrmType);
-            if (!string.IsNullOrEmpty(drm))
-                build.ApplicationDrmType = drm;
-
             if (o.ContentBadgeType >= 0)
                 build.ContentBadgeType = o.ContentBadgeType;
-
-            if (o.FakeSignSelf != 0)
-                build.FselfOptions = FselfOptionsFrom(o.AppVersion, o.FirmwareVersion, o.AuthorityId, o.HasAuthorityId);
 
             ProsperoBuildResult result = ProsperoPackageBuilder.Build(build);
             int written = WriteUtf8(result.OutputPath, outPath, outPathCapacity);
@@ -635,9 +590,9 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Fake-signs every raw ELF module under <paramref name="sourceFolder"/> in place
-    /// (<c>eboot.bin</c>, <c>*.elf</c>, <c>*.prx</c>, <c>*.sprx</c>). Files already SELF are
-    /// skipped. This is the standalone form of the build-time fake-sign step.
+    /// Fake-signs every plain ELF program below <paramref name="sourceFolder"/> in place
+    /// (<c>eboot.bin</c>, <c>*.elf</c>, <c>*.prx</c>, <c>*.sprx</c>). Programs of other tools get
+    /// the form a package needs.
     /// </summary>
     /// <returns>The number of modules converted; -1 on failure (call lpp_last_error).</returns>
     [UnmanagedCallersOnly(EntryPoint = "lpp_fake_sign_folder")]
@@ -679,8 +634,8 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Copies the generated param.json <c>applicationDrmType</c> token (<c>free</c> / <c>standard</c>
-    /// / <c>freemium</c>) for an application type (LPP_APP_TYPE_*) into a caller buffer.
+    /// Copies the <c>applicationDrmType</c> for param.json into a caller buffer: <c>demo</c> for a demo, <c>standard</c>
+    /// for every other application type (LPP_APP_TYPE_*).
     /// </summary>
     /// <returns>The number of bytes written, or a negative value (see lpp_last_error).</returns>
     [UnmanagedCallersOnly(EntryPoint = "lpp_application_drm_type")]
@@ -707,7 +662,7 @@ internal static unsafe class NativeExports
         => (int)ProsperoApplicationTypes.Parse(Utf8ToString(name));
 
     /// <summary>
-    /// Reads a SELF authentication-info sidecar (0x88-byte <c>*.auth_info</c>). Any output pointer
+    /// Reads a file with the rights of a program (0x88 bytes, <c>*.auth_info</c>). Any output pointer
     /// may be NULL; <paramref name="capabilities4"/> and <paramref name="attributes4"/> point to four
     /// 64-bit words each, and <paramref name="category"/> receives the authority category byte
     /// (0x31 fake, 0x45 genuine, 0x48 privileged, 0 unknown).
@@ -738,7 +693,7 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Builds a SELF authentication-info sidecar from supplied fields and writes it to
+    /// Writes a file with the rights of a program to
     /// <paramref name="path"/>. <paramref name="capabilities4"/> and <paramref name="attributes4"/>
     /// each point to four 64-bit words, or may be NULL to write zeroes.
     /// </summary>
@@ -769,7 +724,7 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Reads and projects the NpDrm content-info of the package at <paramref name="path"/> into
+    /// Reads what the package is for the console, from the file at <paramref name="path"/> into
     /// <paramref name="outInfo"/> (title/content id, DRM and content type, flags, patch kind, nested
     /// and finalized markers, and the metadata-container offset).
     /// </summary>
@@ -981,7 +936,7 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Runs the structural acceptance-gate checks on the package at <paramref name="path"/>.
+    /// Checks the headers, param.json and the license of the package at <paramref name="path"/>.
     /// <paramref name="expectedContentId"/> may be NULL to skip the content-id match. The pass,
     /// warning and fail counts are written to the output pointers when non-NULL.
     /// </summary>
@@ -1018,7 +973,7 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Runs the structural acceptance-gate checks on the package at <paramref name="path"/> and writes
+    /// Checks the headers, param.json and the license of the package at <paramref name="path"/> and writes
     /// each check as one line (<c>[Status] Name: Detail</c>) into <paramref name="outBuffer"/>.
     /// <paramref name="expectedContentId"/> may be NULL to skip the content-id match.
     /// </summary>
@@ -1031,15 +986,59 @@ internal static unsafe class NativeExports
             string? p = Utf8ToString(path);
             if (string.IsNullOrEmpty(p)) { _lastError = "path is required"; return -1; }
 
-            ProsperoAcceptanceReport report = ProsperoPkgValidator.Validate(p, Utf8ToString(expectedContentId));
-            var sb = new StringBuilder();
-            for (int i = 0; i < report.Checks.Count; i++)
-            {
-                ProsperoAcceptanceCheck c = report.Checks[i];
-                if (i > 0) sb.Append('\n');
-                sb.Append('[').Append(c.Status).Append("] ").Append(c.Name).Append(": ").Append(c.Detail);
-            }
-            return WriteUtf8(sb.ToString(), outBuffer, capacity);
+            return WriteUtf8(ToText(ProsperoPkgValidator.Validate(p, Utf8ToString(expectedContentId))), outBuffer, capacity);
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            return -1;
+        }
+    }
+
+    private static string ToText(ProsperoAcceptanceReport report)
+        => string.Join('\n', report.Checks.Select(c => $"[{c.Status}] {c.Name}: {c.Detail}"));
+
+    /// <summary>
+    /// Reads the complete package at <paramref name="path"/> and compares it with its own checksums. This finds damaged
+    /// downloads and copies. The counts are written to the output pointers when non-NULL. The image of a package from
+    /// the store is encrypted, so it counts as not checked.
+    /// </summary>
+    /// <returns>1 when nothing is damaged, 0 when something is, -1 on error (call lpp_last_error).</returns>
+    [UnmanagedCallersOnly(EntryPoint = "lpp_verify_package")]
+    public static int VerifyPackage(byte* path, int* passCount, int* failCount, int* notCheckedCount)
+    {
+        try
+        {
+            string? p = Utf8ToString(path);
+            if (string.IsNullOrEmpty(p)) { _lastError = "path is required"; return -1; }
+
+            ProsperoAcceptanceReport report = ProsperoPkgValidator.VerifyChecksums(p);
+            if (passCount is not null) *passCount = report.Checks.Count(c => c.Status == ProsperoCheckStatus.Pass);
+            if (failCount is not null) *failCount = report.Checks.Count(c => c.Status == ProsperoCheckStatus.Fail);
+            if (notCheckedCount is not null) *notCheckedCount = report.Checks.Count(c => c.Status == ProsperoCheckStatus.NotChecked);
+            return report.Accepted ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// The same as <c>lpp_verify_package</c>, with each check as one line (<c>[Status] Name: Detail</c>) in
+    /// <paramref name="outBuffer"/>.
+    /// </summary>
+    /// <returns>The number of bytes written, or a negative value (call lpp_last_error).</returns>
+    [UnmanagedCallersOnly(EntryPoint = "lpp_verify_package_report")]
+    public static int VerifyPackageReport(byte* path, byte* outBuffer, int capacity)
+    {
+        try
+        {
+            string? p = Utf8ToString(path);
+            if (string.IsNullOrEmpty(p)) { _lastError = "path is required"; return -1; }
+
+            return WriteUtf8(ToText(ProsperoPkgValidator.VerifyChecksums(p)), outBuffer, capacity);
         }
         catch (Exception ex)
         {
@@ -1050,7 +1049,8 @@ internal static unsafe class NativeExports
 
     /// <summary>
     /// Reassembles a split disc-backup package (from an <c>app.json</c> path or a directory that
-    /// contains one) into a single package file at <paramref name="outputPath"/>.
+    /// contains one) into a single package file at <paramref name="outputPath"/>. Every part is checked with
+    /// app.crc on the way. A damaged part is an error, and no file is written.
     /// </summary>
     /// <returns>The number of bytes written on success; -1 on failure (call lpp_last_error).</returns>
     [UnmanagedCallersOnly(EntryPoint = "lpp_disc_backup_reassemble")]
@@ -1077,8 +1077,9 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Verifies a split disc-backup package. The package-digest and chunk-CRC results are written to
-    /// the output pointers (1 = match, 0 = mismatch) when non-NULL.
+    /// Compares a split disc-backup package with the two hashes in app.json: the one of the container header and the one of
+    /// app.crc. The results are written to the output pointers (1 = match, 0 = mismatch) when non-NULL.
+    /// <c>lpp_disc_backup_verify_chunk_crcs</c> checks the complete package.
     /// </summary>
     /// <returns>0 on success; -1 on failure (call lpp_last_error).</returns>
     [UnmanagedCallersOnly(EntryPoint = "lpp_disc_backup_verify")]
@@ -1102,12 +1103,11 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Converts a decrypted application backup into a debug package. Substitutes each signed
-    /// executable with its raw ELF from the decrypted subtree, fake-signs the modules, and builds a
-    /// debug image whose mount key derives from the content id and passcode. <paramref name="contentId"/>
+    /// Converts the backup of an application into a fake-signed package. Encrypted programs are replaced by their
+    /// readable copies in the folder <c>decrypted</c>. <paramref name="contentId"/>
     /// and <paramref name="version"/> may be NULL/empty to take them from the backup's param.json;
-    /// <paramref name="passcode"/> may be NULL/empty for the all-zero default. The substituted-module
-    /// count is written to <paramref name="substitutedCount"/> when non-NULL. The output path is
+    /// <paramref name="passcode"/> may be NULL/empty for the all-zero default. The number of
+    /// replaced programs is written to <paramref name="substitutedCount"/> when non-NULL. The output path is
     /// written into <paramref name="outPath"/> as UTF-8.
     /// </summary>
     /// <returns>0 on success; -1 on failure (call lpp_last_error).</returns>
@@ -1154,13 +1154,9 @@ internal static unsafe class NativeExports
     }
 
     /// <summary>
-    /// Converts a decrypted application backup into a debug package with the full option set. Extends
-    /// <see cref="ConvertBackup"/> with the name of the decrypted-module subtree
-    /// (<paramref name="decryptedSubfolder"/>, NULL/empty for <c>decrypted</c>), a flag to drop the
-    /// backup's own <c>right.sprx</c> so the embedded debug module is injected instead
-    /// (<paramref name="useEmbeddedRightSprx"/>), and the inner-image codec
-    /// (<paramref name="innerCompression"/>, LPP_INNER_*). The substituted, plaintext and unresolved
-    /// module counts are written to the output pointers when non-NULL. The output path is written into
+    /// The same as <see cref="ConvertBackup"/>, with the name of the folder with the readable programs
+    /// (<paramref name="decryptedSubfolder"/>, NULL/empty for <c>decrypted</c>). The numbers of replaced, readable and
+    /// unresolved programs are written to the output pointers when non-NULL. The output path is written into
     /// <paramref name="outPath"/> as UTF-8.
     /// </summary>
     /// <returns>0 on success; -1 on failure (call lpp_last_error).</returns>
@@ -1172,8 +1168,8 @@ internal static unsafe class NativeExports
         byte* passcode,
         byte* version,
         byte* decryptedSubfolder,
-        int useEmbeddedRightSprx,
-        int innerCompression,
+        int reserved1,
+        int reserved2,
         int* substitutedCount,
         int* plaintextCount,
         int* unresolvedCount,
@@ -1197,7 +1193,6 @@ internal static unsafe class NativeExports
                 ContentId = Utf8ToString(contentId) ?? "",
                 Passcode = Fallback(Utf8ToString(passcode), new string('0', 32)),
                 Version = Utf8ToString(version) ?? "",
-                UseEmbeddedRightSprx = useEmbeddedRightSprx != 0,
             };
 
             string? sub = Utf8ToString(decryptedSubfolder);
@@ -1391,55 +1386,6 @@ internal static unsafe class NativeExports
     }
 
     // ---- Packaging and launch readiness -----------------------------------------------------
-
-    /// <summary>
-    /// Builds a package from a homebrew folder. <paramref name="contentId"/>, <paramref name="title"/>,
-    /// and <paramref name="version"/> may be NULL/empty to take defaults; <paramref name="passcode"/>
-    /// may be NULL/empty for the all-zero default; <paramref name="moduleName"/> may be NULL/empty
-    /// for "eboot.bin". When non-NULL, <paramref name="outReadiness"/> receives the launch-readiness
-    /// summary. The output path is written into <paramref name="outPath"/> as UTF-8.
-    /// </summary>
-    /// <returns>0 on success; -1 on failure (call lpp_last_error).</returns>
-    [UnmanagedCallersOnly(EntryPoint = "lpp_package_homebrew")]
-    public static int PackageHomebrew(
-        byte* homebrewFolder,
-        byte* outputFolder,
-        byte* contentId,
-        byte* passcode,
-        byte* title,
-        byte* version,
-        byte* moduleName,
-        int innerCompression,
-        LppLaunchReadiness* outReadiness,
-        byte* outPath,
-        int outPathCapacity)
-    {
-        try
-        {
-            string? hb = Utf8ToString(homebrewFolder);
-            string? of = Utf8ToString(outputFolder);
-            if (string.IsNullOrEmpty(hb) || string.IsNullOrEmpty(of))
-            { _lastError = "homebrew_folder and output_folder are required"; return -1; }
-
-            var options = new ProsperoHomebrewPackageOptions
-            {
-                HomebrewFolder = hb,
-                OutputFolder = of,
-                ContentId = Utf8ToString(contentId) ?? "",
-                Passcode = Fallback(Utf8ToString(passcode), new string('0', 32)),
-                Title = Utf8ToString(title) ?? "",
-                Version = Utf8ToString(version) ?? "",
-            };
-            string? module = Utf8ToString(moduleName);
-            if (!string.IsNullOrEmpty(module)) options.ModuleName = module;
-
-            ProsperoHomebrewPackageResult result = ProsperoHomebrewPackager.Package(options);
-            if (outReadiness is not null) FillLaunchReadiness(result.LaunchReadiness, outReadiness);
-            int written = WriteUtf8(result.OutputPath, outPath, outPathCapacity);
-            return written < 0 ? written : 0;
-        }
-        catch (Exception ex) { _lastError = ex.Message; return -1; }
-    }
 
     /// <summary>
     /// Inspects an application root and fills <paramref name="outReadiness"/> with its
@@ -1734,8 +1680,13 @@ internal static unsafe class NativeExports
             string? h = Utf8ToString(hex);
             if (string.IsNullOrEmpty(h)) { _lastError = "hex is required"; return -1; }
 
-            ProsperoEntitlementKey key = ProsperoEntitlementKey.ParseHex(h);
-            return key.Validate(out _) ? 1 : 0;
+            _ = ProsperoEntitlementKey.ParseHex(h);
+            return 1;
+        }
+        catch (FormatException ex)
+        {
+            _lastError = ex.Message;
+            return 0;
         }
         catch (Exception ex) { _lastError = ex.Message; return -1; }
     }

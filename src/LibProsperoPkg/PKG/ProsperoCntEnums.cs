@@ -1,7 +1,7 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// CNT container structures, entries and writer primitives.
+// The numbers, names and flags of the container.
 #nullable disable
 using System;
 using System.Collections.Generic;
@@ -66,6 +66,8 @@ public enum ProsperoCntEntryId : uint
     TARGET_DELTAINFO_DAT = 0x00000407,
     ORIGIN_DELTAINFO_DAT = 0x00000408,
     PSRESERVED_DAT = 0x00000409,
+    // The hashes of all blocks of the image. This entry has no name in the container.
+    IMAGEDIGS_DAT = 0x0000040A,
     PARAM_SFO = 0x00001000,
     PLAYGO_CHUNK_DAT = 0x00001001,
     PLAYGO_CHUNK_SHA = 0x00001002,
@@ -343,6 +345,9 @@ public enum ProsperoCntEntryId : uint
     TROPHY__TROPHY97_TRP = 0x00001461,
     TROPHY__TROPHY98_TRP = 0x00001462,
     TROPHY__TROPHY99_TRP = 0x00001463,
+    // The first of 32 numbers each: trophy2/trophyNN.ucp and uds/udsNN.ucp.
+    TROPHY2__TROPHY00_UCP = 0x00001480,
+    UDS__UDS00_UCP = 0x000014A0,
     KEYMAP_RP__001_PNG = 0x00001600,
     KEYMAP_RP__002_PNG = 0x00001601,
     KEYMAP_RP__003_PNG = 0x00001602,
@@ -663,6 +668,16 @@ public enum ProsperoCntEntryId : uint
     KEYMAP_RP__30__008_PNG = 0x000017F7,
     KEYMAP_RP__30__009_PNG = 0x000017F8,
     KEYMAP_RP__30__010_PNG = 0x000017F9,
+    PARAM_JSON = 0x00002000,
+    PLAYGO_HASH_TABLE_DAT = 0x00002010,
+    PLAYGO_FICM_DAT = 0x00002011,
+    UDS__NPBIND_DAT = 0x00002020,
+    TROPHY2__NPBIND_DAT = 0x00002021,
+    // The pictures for single languages have the 31 numbers from the ones with 00.
+    PIC2_PNG = 0x00002040,
+    PIC2_00_PNG = 0x00002041,
+    PIC2_DDS = 0x00002060,
+    PIC2_00_DDS = 0x00002061,
 };
 public static class ProsperoCntEntryNames
 {
@@ -686,6 +701,7 @@ public static class ProsperoCntEntryNames
     { ProsperoCntEntryId.TARGET_DELTAINFO_DAT, "target-deltainfo.dat" },
     { ProsperoCntEntryId.ORIGIN_DELTAINFO_DAT, "origin-deltainfo.dat" },
     { ProsperoCntEntryId.PSRESERVED_DAT, "psreserved.dat" },
+    { ProsperoCntEntryId.IMAGEDIGS_DAT, "imagedigs.dat" },
     { ProsperoCntEntryId.PARAM_SFO, "param.sfo" },
     { ProsperoCntEntryId.PLAYGO_CHUNK_DAT, "playgo-chunk.dat" },
     { ProsperoCntEntryId.PLAYGO_CHUNK_SHA, "playgo-chunk.sha" },
@@ -708,6 +724,13 @@ public static class ProsperoCntEntryNames
     { ProsperoCntEntryId.ICON0_DDS, "icon0.dds" },
     { ProsperoCntEntryId.PIC0_DDS, "pic0.dds" },
     { ProsperoCntEntryId.PIC1_DDS, "pic1.dds" },
+    { ProsperoCntEntryId.PARAM_JSON, "param.json" },
+    { ProsperoCntEntryId.PLAYGO_HASH_TABLE_DAT, "playgo-hash-table.dat" },
+    { ProsperoCntEntryId.PLAYGO_FICM_DAT, "playgo-ficm.dat" },
+    { ProsperoCntEntryId.UDS__NPBIND_DAT, "uds/npbind.dat" },
+    { ProsperoCntEntryId.TROPHY2__NPBIND_DAT, "trophy2/npbind.dat" },
+    { ProsperoCntEntryId.PIC2_PNG, "pic2.png" },
+    { ProsperoCntEntryId.PIC2_DDS, "pic2.dds" },
   };
         for (var i = 0; i < 31; i++)
         {
@@ -715,6 +738,8 @@ public static class ProsperoCntEntryNames
             IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.ICON0_00_DDS + i), $"icon0_{i:d2}.dds");
             IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.PIC1_00_PNG + i), $"pic1_{i:d2}.png");
             IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.PIC1_00_DDS + i), $"pic1_{i:d2}.dds");
+            IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.PIC2_00_PNG + i), $"pic2_{i:d2}.png");
+            IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.PIC2_00_DDS + i), $"pic2_{i:d2}.dds");
             IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.CHANGEINFO__CHANGEINFO_00_XML + i), $"changeinfo/changeinfo_{i:d2}.xml");
             if (i < 10)
             {
@@ -724,6 +749,11 @@ public static class ProsperoCntEntryNames
             {
                 IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.KEYMAP_RP__00__001_PNG + (16 * i) + j), $"keymap_rp/{i:d2}/0{j + 1:d2}.png");
             }
+        }
+        for (var i = 0; i < 32; i++)
+        {
+            IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.TROPHY2__TROPHY00_UCP + i), $"trophy2/trophy{i:d2}.ucp");
+            IdToName.Add((ProsperoCntEntryId)((int)ProsperoCntEntryId.UDS__UDS00_UCP + i), $"uds/uds{i:d2}.ucp");
         }
         for (var i = 0; i < 100; i++)
         {

@@ -1,10 +1,13 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Shared utility primitives: crypto, binary IO and stream helpers.
+// Data that is read at any place: files, streams and parts of them.
 #nullable disable
+using Microsoft.Win32.SafeHandles;
 using System;
+using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace LibProsperoPkg.Util;
@@ -13,37 +16,18 @@ static class MemoryReaderExtensions
 {
     public static void Read<T>(this IMemoryReader reader, long pos, out T value) where T : struct
     {
-        int sizeOfT = Marshal.SizeOf(typeof(T));
-        var buf = new byte[sizeOfT];
-        reader.Read(pos, buf, 0, sizeOfT);
-        value = ByteArrayToStructure<T>(buf, 0);
+        var single = new T[1];
+        reader.ReadArray(pos, single, 0, 1);
+        value = single[0];
     }
 
     public static void ReadArray<T>(this IMemoryReader reader, long pos, T[] value, int offset, int count) where T : struct
     {
-        // Fast path for bytes
-        if (value is byte[] b)
-        {
-            reader.Read(pos, b, offset, count);
-            return;
-        }
-        // Slow path
-        int sizeOfT = Marshal.SizeOf(typeof(T));
-        var buf = new byte[sizeOfT * count];
-        reader.Read(pos, buf, 0, sizeOfT * count);
-        for (var i = 0; i < count; i++)
-        {
-            value[i] = ByteArrayToStructure<T>(buf, i * sizeOfT);
-        }
-    }
-
-    // https://stackoverflow.com/a/2887
-    private static unsafe T ByteArrayToStructure<T>(byte[] bytes, int offset) where T : struct
-    {
-        fixed (byte* ptr = &bytes[offset])
-        {
-            return (T)Marshal.PtrToStructure((IntPtr)ptr, typeof(T));
-        }
+        byte[] bytes = value as byte[] ?? new byte[Unsafe.SizeOf<T>() * count];
+        bool isDirect = ReferenceEquals(bytes, value);
+        reader.Read(pos, bytes, isDirect ? offset : 0, isDirect ? count : bytes.Length);
+        if (!isDirect)
+            MemoryMarshal.Cast<byte, T>(bytes).CopyTo(value.AsSpan(offset, count));
     }
 }
 public interface IMemoryAccessor : IMemoryReader
@@ -117,43 +101,32 @@ class ChunkedMemoryReader : IMemoryReader
         }
     }
 }
-/// <summary>
-/// Non-thread safe buffered reader
-/// </summary>
-class BufferedMemoryReader : IMemoryReader
+/// <summary>Reads whole blocks and keeps the last one. It is for one thread only.</summary>
+internal sealed class BufferedMemoryReader(IMemoryReader reader, int blockSize) : IMemoryReader
 {
-    private long bufferStart;
-    private byte[] buffer;
-    private IMemoryReader reader;
-    public BufferedMemoryReader(IMemoryReader mr, int bufferSize)
-    {
-        buffer = new byte[bufferSize];
-        reader = mr;
-        bufferStart = -buffer.Length - 1;
-    }
-
-    public void Dispose()
-    {
-    }
+    private readonly byte[] _block = new byte[blockSize];
+    private long _number = -1;
 
     public void Read(long pos, byte[] buf, int offset, int count)
     {
         while (count > 0)
         {
-            if (bufferStart > pos || pos >= bufferStart + buffer.Length)
+            int inside = (int)(pos % blockSize), length = Math.Min(blockSize - inside, count);
+            if (pos / blockSize != _number)
             {
-                bufferStart = pos;
-                reader.Read(pos, buffer, 0, buffer.Length);
+                reader.Read(pos - inside, _block, 0, blockSize);
+                _number = pos / blockSize;
             }
-            int offsetIntoBuffer = (int)(pos - bufferStart);
-            int toReadFromChunk = Math.Min(buffer.Length - offsetIntoBuffer, count);
-            Buffer.BlockCopy(buffer, offsetIntoBuffer, buf, offset, toReadFromChunk);
-            pos += toReadFromChunk;
-            offset += toReadFromChunk;
-            count -= toReadFromChunk;
+            _block.AsSpan(inside, length).CopyTo(buf.AsSpan(offset));
+            pos += length;
+            offset += length;
+            count -= length;
         }
     }
+
+    public void Dispose() { }
 }
+
 public class MemoryMappedViewAccessor_ : IMemoryAccessor
 {
     private MemoryMappedViewAccessor _va;
@@ -182,8 +155,36 @@ public class MemoryMappedViewAccessor_ : IMemoryAccessor
 
     public void Read(long pos, byte[] buf, int offset, int count)
     {
-        _va.ReadArray(pos, buf, offset, count);
+        if (_va.ReadArray(pos, buf, offset, count) != count)
+            throw new EndOfStreamException("The file is shorter than its header says.");
     }
+}
+
+/// <summary>
+/// Reads a file from a given place on. Several threads can use it at the same time.
+/// </summary>
+internal sealed class FileReader : IMemoryReader
+{
+    private readonly SafeFileHandle file;
+    private readonly long start;
+
+    public FileReader(SafeFileHandle file, long start) => (this.file, this.start) = (file, start);
+
+    public void Read(long pos, byte[] buf, int offset, int count)
+    {
+        while (count > 0)
+        {
+            int read = RandomAccess.Read(file, buf.AsSpan(offset, count), start + pos);
+            if (read == 0)
+                throw new EndOfStreamException("The file is shorter than its header says.");
+            pos += read;
+            offset += read;
+            count -= read;
+        }
+    }
+
+    // The file belongs to the caller.
+    public void Dispose() { }
 }
 
 public class StreamReader : IMemoryReader

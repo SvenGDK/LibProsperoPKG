@@ -1,8 +1,9 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// CNT container structures, entries and writer primitives.
-#nullable disable
+// The entries of the container and its table.
+#nullable enable
+using LibProsperoPkg.Keys;
 using LibProsperoPkg.Util;
 using System;
 using System.Collections.Generic;
@@ -12,275 +13,197 @@ using System.Text;
 
 namespace LibProsperoPkg.PKG;
 
-/// <summary>
-/// Represents the data of an entry
-/// </summary>
+/// <summary>An entry with its data.</summary>
 public abstract class ProsperoCntEntry
 {
+    /// <summary>The number of the entry.</summary>
     public abstract ProsperoCntEntryId Id { get; }
-    public abstract uint Length { get; }
-    public abstract string Name { get; }
-    public abstract void Write(Stream s);
-    public ProsperoCntMetaEntry meta;
 
-    /// <summary>
-    /// Writes the entry in an encrypted form to the given stream.
-    /// </summary>
+    /// <summary>The size of the data.</summary>
+    public abstract uint Length { get; }
+
+    /// <summary>The file name, or null when the entry has none.</summary>
+    public abstract string? Name { get; }
+
+    /// <summary>The row in the table of the container.</summary>
+    public ProsperoCntMetaEntry meta = new();
+
+    /// <summary>Writes the data.</summary>
+    public abstract void Write(Stream s);
+
+    /// <summary>Writes the encrypted data. Zeros fill it up to a multiple of 16 bytes.</summary>
     public void WriteEncrypted(Stream s, string contentId, string passcode)
     {
-        var iv_key = Crypto.Sha256(
-              meta.GetBytes()
-              .Concat(Crypto.ComputeKeys(contentId, passcode, meta.KeyIndex))
-              .ToArray());
-        var tmp = new byte[Length];
-        using (var ms = new MemoryStream(tmp))
-        {
-            Write(ms);
-        }
-        Crypto.AesCbcCfb128Encrypt(tmp, tmp, tmp.Length, iv_key.Skip(16).Take(16).ToArray(), iv_key.Take(16).ToArray());
-        s.Write(tmp, 0, tmp.Length);
+        byte[] data = new byte[(Length + 15) & ~15];
+        Write(new MemoryStream(data));
+        s.Write(Crypto.CryptEntry(data, meta.GetBytes(), meta.KeyIndex, contentId, passcode, encrypt: true));
     }
 }
 
-/// <summary>
-/// The representation of an entry in the PKG entry table.
-/// </summary>
+/// <summary>A row in the table of the container.</summary>
 public class ProsperoCntMetaEntry
 {
+    private const int Size = 32;
+
+    /// <summary>The number of the entry.</summary>
     public ProsperoCntEntryId id;
+
+    /// <summary>The place of the file name in the list of names.</summary>
     public uint NameTableOffset;
+
+    /// <summary>The highest bit marks an encrypted entry.</summary>
     public uint Flags1;
+
+    /// <summary>The bits 12 to 15 have the number of the key.</summary>
     public uint Flags2;
+
+    /// <summary>The place of the data in the container.</summary>
     public uint DataOffset;
+
+    /// <summary>The size of the data.</summary>
     public uint DataSize;
-    // public ulong Pad; // zero-pad
 
-    public void Write(Stream s)
-    {
-        s.WriteUInt32BE((uint)id);
-        s.WriteUInt32BE(NameTableOffset);
-        s.WriteUInt32BE(Flags1);
-        s.WriteUInt32BE(Flags2);
-        s.WriteUInt32BE(DataOffset);
-        s.WriteUInt32BE(DataSize);
-        s.Position += 8; // pad
-    }
-    public static ProsperoCntMetaEntry Read(Stream s)
-    {
-        var ret = new ProsperoCntMetaEntry();
-        ret.id = (ProsperoCntEntryId)s.ReadUInt32BE();
-        ret.NameTableOffset = s.ReadUInt32BE();
-        ret.Flags1 = s.ReadUInt32BE();
-        ret.Flags2 = s.ReadUInt32BE();
-        ret.DataOffset = s.ReadUInt32BE();
-        ret.DataSize = s.ReadUInt32BE();
-        s.Position += 8;
-        return ret;
-    }
+    /// <summary>The number of the key for an encrypted entry.</summary>
     public uint KeyIndex => (Flags2 & 0xF000) >> 12;
-    public bool Encrypted => (Flags1 & 0x80000000) != 0;
 
+    /// <summary>True when the data is encrypted.</summary>
+    public bool Encrypted => (Flags1 & ProsperoPkgLayout.EntryFlagEncrypted) != 0;
+
+    /// <summary>The row as it is in the container. The last 8 bytes are zeros.</summary>
     public byte[] GetBytes()
     {
-        var buf = new byte[32];
-        using (var ms = new MemoryStream(buf))
-        {
-            Write(ms);
-        }
-        return buf;
+        byte[] row = new byte[Size];
+        var stream = new MemoryStream(row);
+        foreach (uint value in (uint[])[(uint)id, NameTableOffset, Flags1, Flags2, DataOffset, DataSize])
+            stream.WriteUInt32BE(value);
+        return row;
     }
 }
 
-/// <summary>
-/// Generic entry, for when all you need is a bunch o' bytes
-/// </summary>
-public class ProsperoCntGenericEntry : ProsperoCntEntry
+/// <summary>An entry with any data.</summary>
+public class ProsperoCntGenericEntry(ProsperoCntEntryId id, string? name = null) : ProsperoCntEntry
 {
-    public ProsperoCntGenericEntry(ProsperoCntEntryId id, string name = null)
-    {
-        Id = id;
-        Name = name;
-    }
+    /// <summary>The data.</summary>
+    public byte[] FileData = [];
 
-    public byte[] FileData;
-    public override ProsperoCntEntryId Id { get; }
-    public override string Name { get; }
-    public override uint Length => (uint)(FileData?.Length ?? 0);
-    public override void Write(Stream s)
-    {
-        s.Write(FileData, 0, FileData.Length);
-    }
+    /// <inheritdoc/>
+    public override ProsperoCntEntryId Id => id;
+
+    /// <inheritdoc/>
+    public override string? Name => name;
+
+    /// <inheritdoc/>
+    public override uint Length => (uint)FileData.Length;
+
+    /// <inheritdoc/>
+    public override void Write(Stream s) => s.Write(FileData);
 }
 
-/// <summary>
-/// A single RSA-encrypted key and its digest.
-/// </summary>
+/// <summary>An encrypted key and its digest.</summary>
 public class ProsperoCntEntryKey
 {
-    public byte[] digest = new byte[32];
-    public byte[] key = new byte[256];
+    /// <summary>The digest of the key, combined with the key itself.</summary>
+    public required byte[] digest;
+
+    /// <summary>The encrypted key.</summary>
+    public required byte[] key;
 }
 
 /// <summary>
-/// The ENTRY_KEYS entry.
+/// The seven keys of the package (ENTRY_KEYS). They are made from the content ID and the passcode, and each one is encrypted with
+/// a public RSA key of its own (3072 bits). The first one is the passcode itself.
 /// </summary>
 public class ProsperoCntKeysEntry : ProsperoCntEntry
 {
-    public ProsperoCntKeysEntry(byte[] digest, ProsperoCntEntryKey[] keys)
-    {
-        seedDigest = digest;
-        Keys = keys;
-    }
+    private const int KeyCount = 7, RsaKeySize = 384, DigestSize = 32;
+
+    /// <summary>Makes the keys of a package.</summary>
+    /// <param name="contentId">The content ID with 36 characters.</param>
+    /// <param name="passcode">The passcode with 32 characters.</param>
     public ProsperoCntKeysEntry(string contentId, string passcode)
     {
-        Keys = new ProsperoCntEntryKey[7];
-        // PS5 CNT ENTRY_KEYS (0x10, 2944 bytes): the seed is SHA3-256 of the 48-byte content id, and the
-        // seven passcode-derived keys are wrapped with RSA-3072 (EME-PKCS#1 v1.5) under the pkg moduli in
-        // Keys/Data/passcode.bin (7 x 384-byte moduli). Each of the seven digests wraps its passcode-derived
-        // key under the matching modulus.
-        seedDigest = Crypto.Sha3_256(Encoding.ASCII.GetBytes(contentId.PadRight(48, '\0')));
-        var moduli = LibProsperoPkg.Keys.ProsperoKeys.PasscodeKey; // 7 * 384-byte RSA-3072 moduli (big-endian)
-        for (uint i = 0; i < 7; i++)
+        seedDigest = Crypto.Sha3_256(Encoding.ASCII.GetBytes(contentId.PadRight(ProsperoPkgLayout.ContentIdSize, '\0')));
+        Keys = [.. Enumerable.Range(0, KeyCount).Select(i =>
         {
-            var passcodeKey = Crypto.ComputeKeys(contentId, passcode, i, useSha3: true);
-            var modulus = moduli.Slice((int)i * 384, 384).ToArray();
-            Keys[i] = new ProsperoCntEntryKey
+            byte[] derived = Crypto.ComputeKeys(contentId, passcode, (uint)i, useSha3: true);
+            return new ProsperoCntEntryKey
             {
-                digest = Crypto.Sha3_256(passcodeKey).Xor(passcodeKey),
-                key = Crypto.RsaPkcs1EncryptKey(modulus, passcodeKey)
+                digest = Crypto.Sha3_256(derived).Xor(derived),
+                key = Crypto.RsaPkcs1EncryptKey(
+                    ProsperoKeys.PasscodeKey.Slice(i * RsaKeySize, RsaKeySize).ToArray(), i == 0 ? Encoding.ASCII.GetBytes(passcode) : derived),
             };
-        }
-        // Index 0 wraps the raw passcode ASCII (the passcode-recovery slot), not its derived key.
-        Keys[0].key = Crypto.RsaPkcs1EncryptKey(moduli.Slice(0, 384).ToArray(), Encoding.ASCII.GetBytes(passcode));
+        })];
     }
+
+    /// <summary>The digest of the content ID.</summary>
     public byte[] seedDigest;
+
+    /// <summary>The keys.</summary>
     public ProsperoCntEntryKey[] Keys;
+
+    /// <inheritdoc/>
     public override ProsperoCntEntryId Id => ProsperoCntEntryId.ENTRY_KEYS;
-    public override string Name => null;
-    public override uint Length => (uint)(32 + Keys.Length * 32 + Keys.Sum(k => k.key.Length));
+
+    /// <inheritdoc/>
+    public override string? Name => null;
+
+    /// <inheritdoc/>
+    public override uint Length => DigestSize + (KeyCount * (DigestSize + RsaKeySize));
+
+    /// <inheritdoc/>
     public override void Write(Stream s)
     {
-        s.Write(seedDigest, 0, 32);
-        foreach (var key in Keys)
-        {
-            s.Write(key.digest, 0, 32);
-        }
-        foreach (var key in Keys)
-        {
-            s.Write(key.key, 0, key.key.Length);
-        }
-    }
-    public static ProsperoCntKeysEntry Read(ProsperoCntMetaEntry e, Stream pkg)
-    {
-        pkg.Position = e.DataOffset;
-        var seedDigest = pkg.ReadBytes(32);
-        var digests = new byte[7][];
-        var keys = new ProsperoCntEntryKey[7];
-        // Wrapped-key size follows the entry size (RSA-3072 = 384 bytes).
-        int keySize = ((int)e.DataSize - 32 - 7 * 32) / 7;
-        if (keySize <= 0)
-            throw new InvalidDataException(
-                $"CNT keys entry is too small ({e.DataSize} bytes) to hold the seed digest, 7 digests and 7 wrapped keys.");
-        for (var x = 0; x < 7; x++)
-        {
-            digests[x] = pkg.ReadBytes(32);
-        }
-        for (var x = 0; x < 7; x++)
-        {
-            keys[x] = new ProsperoCntEntryKey
-            {
-                digest = digests[x],
-                key = pkg.ReadBytes(keySize)
-            };
-        }
-        return new ProsperoCntKeysEntry(seedDigest, keys) { meta = e };
+        s.Write(seedDigest);
+        foreach (ProsperoCntEntryKey key in Keys)
+            s.Write(key.digest);
+        foreach (ProsperoCntEntryKey key in Keys)
+            s.Write(key.key);
     }
 }
 
-/// <summary>
-/// The table of names for entries that have filenames.
-/// </summary>
+/// <summary>The list of the file names (ENTRY_NAMES). It starts with an empty name.</summary>
 public class ProsperoCntNameTableEntry : ProsperoCntEntry
 {
-    /// <summary>
-    /// Default constructor, intended for a new PKG
-    /// </summary>
-    public ProsperoCntNameTableEntry() { }
-    /// <summary>
-    /// Constructor intended to be used when reading from a PKG
-    /// </summary>
-    public ProsperoCntNameTableEntry(List<string> names)
+    private readonly List<string> _names = [""];
+    private readonly Dictionary<string, uint> _places = new() { [""] = 0 };
+    private uint _length = 1;
+
+    /// <summary>The place of a name. A new one is added.</summary>
+    public uint GetOffset(string? name)
     {
-        int len = 0;
-        Names = new Dictionary<string, int>();
-        nameList = names;
-        foreach (var n in names)
+        name ??= "";
+        if (!_places.TryGetValue(name, out uint place))
         {
-            Names.Add(n, len);
-            len += n.Length + 1;
+            place = _length;
+            _names.Add(name);
+            _places.Add(name, place);
+            _length += (uint)name.Length + 1;
         }
-    }
-    private int length = 1;
-    private Dictionary<string, int> Names = new Dictionary<string, int> { { "", 0 } };
-    private List<string> nameList = new List<string> { "" };
-    /// <summary>
-    /// Gets the offset of a name, adding it to the table if it's not here already.
-    /// </summary>
-    public uint GetOffset(string name)
-    {
-        if (name == null || name == "") return 0;
-        if (!Names.ContainsKey(name))
-        {
-            nameList.Add(name);
-            Names[name] = length;
-            length += name.Length + 1;
-        }
-        return (uint)Names[name];
+        return place;
     }
 
-    public string GetName(uint offset)
-    {
-        int s = 0;
-        foreach (var n in nameList)
-        {
-            if (s == offset) return n;
-            s += n.Length + 1;
-        }
-        return null;
-    }
-
+    /// <inheritdoc/>
     public override ProsperoCntEntryId Id => ProsperoCntEntryId.ENTRY_NAMES;
-    public override string Name => null;
-    public override uint Length => (uint)length;
+
+    /// <inheritdoc/>
+    public override string? Name => null;
+
+    /// <inheritdoc/>
+    public override uint Length => _length;
+
+    /// <inheritdoc/>
     public override void Write(Stream s)
     {
-        foreach (var k in nameList)
-        {
-            var bytes = Encoding.ASCII.GetBytes(k);
-            s.Write(bytes, 0, bytes.Length);
-            s.WriteByte(0);
-        }
-    }
-
-    public static ProsperoCntNameTableEntry Read(ProsperoCntMetaEntry e, Stream pkg)
-    {
-        var sz = 0;
-        var names = new List<string>();
-        pkg.Position = e.DataOffset;
-        while (sz < e.DataSize)
-        {
-            var name = pkg.ReadASCIINullTerminated((int)e.DataSize);
-            names.Add(name);
-            sz += name.Length + 1;
-        }
-        return new ProsperoCntNameTableEntry(names) { meta = e };
+        foreach (string name in _names)
+            s.Write(Encoding.ASCII.GetBytes(name + "\0"));
     }
 }
 
+/// <summary>The digests in <see cref="ProsperoCntGeneralDigestsEntry"/>, in their order.</summary>
 [Flags]
 public enum ProsperoCntGeneralDigest : int
 {
-    DigestMetaData = 1 << 0, // Never set.
+    DigestMetaData = 1 << 0, // This one is never used.
     ContentDigest = 1 << 1,
     GameDigest = 1 << 2,
     HeaderDigest = 1 << 3,
@@ -296,96 +219,56 @@ public enum ProsperoCntGeneralDigest : int
     OriginGameDigest = 1 << 13,
     TargetGameDigest = 1 << 14,
 }
-/// <summary>
-/// The GENERAL_DIGESTS entry.
-/// </summary>
+
+/// <summary>The digests of the parts of a package (GENERAL_DIGESTS), see <see cref="ProsperoImageDigests"/>.</summary>
 public class ProsperoCntGeneralDigestsEntry : ProsperoCntEntry
 {
-    public ushort unk1 = 0xD256;
-    public ushort type = 0x100;
-    public ProsperoCntGeneralDigest set_digests = 0;
-    public Dictionary<ProsperoCntGeneralDigest, byte[]> Digests = new Dictionary<ProsperoCntGeneralDigest, byte[]>
-{
-  { ProsperoCntGeneralDigest.ContentDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.GameDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.HeaderDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.SystemDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.MajorParamDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.ParamDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.PlaygoDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.TrophyDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.ManualDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.KeymapDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.OriginDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.TargetDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.OriginGameDigest, new byte[32] },
-  { ProsperoCntGeneralDigest.TargetGameDigest, new byte[32] },
-};
+    private const int HeaderSize = 0x20, Count = 14;
+    private const ushort Magic = 0xD256, Version = 0x0102;
 
-    public void Set(ProsperoCntGeneralDigest flag, byte[] value)
-    {
-        Buffer.BlockCopy(value, 0, Digests[flag], 0, 32);
-        set_digests |= flag;
-    }
+    /// <summary>The digests that are used. The other ones are zeros.</summary>
+    public Dictionary<ProsperoCntGeneralDigest, byte[]> Digests { get; } = [];
 
+    /// <inheritdoc/>
     public override ProsperoCntEntryId Id => ProsperoCntEntryId.GENERAL_DIGESTS;
-    public override uint Length =>
-      type == 0x100 ? 0x180u
-      : type == 0x101 ? 0x1C0u
-      : 0x1E0u;
-    public override string Name => null;
 
+    /// <inheritdoc/>
+    public override string? Name => null;
+
+    /// <inheritdoc/>
+    public override uint Length => HeaderSize + (Count * ProsperoImageDigests.DigestSize);
+
+    /// <inheritdoc/>
     public override void Write(Stream s)
     {
-        s.WriteUInt16BE(unk1);
-        s.WriteUInt16BE(type);
-        s.Position += 24;
-        s.WriteInt32BE((int)set_digests);
-
-        // Emit exactly (Length - 0x20)/0x20 digest slots in enum (bit) order: 0x100 -> 11 slots,
-        // 0x101 -> 13, 0x102 -> all 14 (so the Target slot at +0x180 is written for the full table).
-        ProsperoCntGeneralDigest[] order =
-        [
-            ProsperoCntGeneralDigest.ContentDigest, ProsperoCntGeneralDigest.GameDigest, ProsperoCntGeneralDigest.HeaderDigest,
-            ProsperoCntGeneralDigest.SystemDigest, ProsperoCntGeneralDigest.MajorParamDigest, ProsperoCntGeneralDigest.ParamDigest,
-            ProsperoCntGeneralDigest.PlaygoDigest, ProsperoCntGeneralDigest.TrophyDigest, ProsperoCntGeneralDigest.ManualDigest,
-            ProsperoCntGeneralDigest.KeymapDigest, ProsperoCntGeneralDigest.OriginDigest, ProsperoCntGeneralDigest.TargetDigest,
-            ProsperoCntGeneralDigest.OriginGameDigest, ProsperoCntGeneralDigest.TargetGameDigest,
-        ];
-        int slotCount = (int)((Length - 0x20u) / 0x20u);
-        for (int i = 0; i < slotCount && i < order.Length; i++)
-            s.Write(Digests[order[i]], 0, 32);
-    }
-
-    public static ProsperoCntGeneralDigestsEntry Read(Stream s)
-    {
-        var ret = new ProsperoCntGeneralDigestsEntry();
-        ret.unk1 = s.ReadUInt16BE();
-        ret.type = s.ReadUInt16BE();
-        s.Position += 24;
-        ret.set_digests = (ProsperoCntGeneralDigest)s.ReadUInt32BE();
-        for (var d = ProsperoCntGeneralDigest.ContentDigest; (int)d < 1 << 15; d = (ProsperoCntGeneralDigest)((int)d << 1))
-        {
-            s.ReadExactly(ret.Digests[d], 0, 32);
-        }
-        return ret;
+        s.WriteUInt16BE(Magic);
+        s.WriteUInt16BE(Version);
+        s.Write(new byte[HeaderSize - (2 * sizeof(ushort)) - sizeof(int)]);
+        s.WriteInt32BE((int)Digests.Keys.Aggregate(default(ProsperoCntGeneralDigest), (all, digest) => all | digest));
+        for (int bit = 1; bit <= Count; bit++)
+            s.Write(Digests.GetValueOrDefault((ProsperoCntGeneralDigest)(1 << bit)) ?? new byte[ProsperoImageDigests.DigestSize]);
     }
 }
 
-/// <summary>
-/// The table of meta entries that points to the rest of the entries.
-/// </summary>
+/// <summary>The table of the container (METAS): a row for each entry.</summary>
 public class ProsperoCntMetasEntry : ProsperoCntEntry
 {
-    public List<ProsperoCntMetaEntry> Metas = new List<ProsperoCntMetaEntry>();
+    /// <summary>The rows.</summary>
+    public List<ProsperoCntMetaEntry> Metas = [];
+
+    /// <inheritdoc/>
     public override ProsperoCntEntryId Id => ProsperoCntEntryId.METAS;
-    public override uint Length => (uint)Metas.Count * 32;
-    public override string Name => null;
+
+    /// <inheritdoc/>
+    public override string? Name => null;
+
+    /// <inheritdoc/>
+    public override uint Length => (uint)Metas.Count * ProsperoPkgLayout.EntryMetaSize;
+
+    /// <inheritdoc/>
     public override void Write(Stream s)
     {
-        foreach (var entry in Metas)
-        {
-            entry.Write(s);
-        }
+        foreach (ProsperoCntMetaEntry row in Metas)
+            s.Write(row.GetBytes());
     }
 }

@@ -1,7 +1,8 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PFS image structures, builder and reader primitives.
+// The flat_path_table of an image: the hash of every path and the number of its node, so that the console finds a
+// file without reading folders. Paths with the same hash are in a second list, the collision_resolver.
 #nullable disable
 using LibProsperoPkg.Util;
 using System;

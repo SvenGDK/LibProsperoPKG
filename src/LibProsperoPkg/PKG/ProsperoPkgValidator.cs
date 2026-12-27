@@ -1,173 +1,178 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Validates a parsed package against the console-side acceptance gate: the structural
-// preconditions the mount path checks before it will read the key entry and mount a title.
-// This does not reproduce the console's cryptographic checks; it verifies the structural gate
-// a package must pass to be mountable.
+// Checks a package before it goes to a console. Validate only reads its headers and small files. VerifyChecksums reads the
+// complete package. Signatures are not checked, because kstuff does not look at them.
 
+#nullable enable
+using LibProsperoPkg.License;
 using LibProsperoPkg.NpDrm;
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
 
 namespace LibProsperoPkg.PKG;
 
-/// <summary>The outcome of a single acceptance-gate check.</summary>
+/// <summary>The result of a check.</summary>
 public enum ProsperoCheckStatus
 {
-    /// <summary>The precondition is met.</summary>
+    /// <summary>Everything is right.</summary>
     Pass,
 
-    /// <summary>Non-blocking: unusual but not necessarily fatal to mounting.</summary>
+    /// <summary>This is unusual. Some consoles can use the package.</summary>
     Warning,
 
-    /// <summary>The precondition is not met; the mount path would reject the package.</summary>
+    /// <summary>A console refuses the package.</summary>
     Fail,
+
+    /// <summary>Nothing in the package tells whether this is right.</summary>
+    NotChecked,
 }
 
-/// <summary>A single named acceptance-gate check and its result.</summary>
+/// <summary>A check and its result.</summary>
 public sealed class ProsperoAcceptanceCheck
 {
-    /// <summary>The short check name.</summary>
+    /// <summary>A short name.</summary>
     public required string Name { get; init; }
 
-    /// <summary>The check outcome.</summary>
+    /// <summary>The result.</summary>
     public required ProsperoCheckStatus Status { get; init; }
 
-    /// <summary>A human-readable explanation of the outcome.</summary>
+    /// <summary>What was found.</summary>
     public required string Detail { get; init; }
 }
 
-/// <summary>The full acceptance-gate report for a package.</summary>
+/// <summary>The results of all checks.</summary>
 public sealed class ProsperoAcceptanceReport
 {
-    /// <summary>The individual checks, in evaluation order.</summary>
+    /// <summary>The checks in their order.</summary>
     public required IReadOnlyList<ProsperoAcceptanceCheck> Checks { get; init; }
 
-    /// <summary>True when no check failed (warnings are allowed).</summary>
-    public bool Accepted
-    {
-        get
-        {
-            foreach (ProsperoAcceptanceCheck c in Checks)
-            {
-                if (c.Status == ProsperoCheckStatus.Fail) return false;
-            }
-            return true;
-        }
-    }
+    /// <summary>True when no check failed. There can be warnings.</summary>
+    public bool Accepted => Checks.All(check => check.Status != ProsperoCheckStatus.Fail);
 
-    /// <summary>True when at least one check produced a warning.</summary>
-    public bool HasWarnings
-    {
-        get
-        {
-            foreach (ProsperoAcceptanceCheck c in Checks)
-            {
-                if (c.Status == ProsperoCheckStatus.Warning) return true;
-            }
-            return false;
-        }
-    }
+    /// <summary>True when there is a warning.</summary>
+    public bool HasWarnings => Checks.Any(check => check.Status == ProsperoCheckStatus.Warning);
 }
 
-/// <summary>
-/// Checks a parsed <see cref="ProsperoPkg"/> against the structural acceptance gate the console
-/// mount path enforces.
-/// </summary>
+/// <summary>Checks a package. See the file header.</summary>
 public static class ProsperoPkgValidator
 {
-    /// <summary>Reads and validates a package file.</summary>
-    public static ProsperoAcceptanceReport Validate(string path, string? expectedContentId = null) =>
-        Validate(ProsperoPkgReader.Read(path), expectedContentId);
+    /// <summary>Checks the headers of a package, its param.json and its license.</summary>
+    /// <param name="path">The package.</param>
+    /// <param name="expectedContentId">The content ID that the package must have, or null for any.</param>
+    /// <exception cref="InvalidDataException">The file is not a PS5 package, or its headers are damaged.</exception>
+    public static ProsperoAcceptanceReport Validate(string path, string? expectedContentId = null)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        ProsperoPkg package = ProsperoPkgReader.Read(file);
+        ProsperoAcceptanceReport report = Validate(package, expectedContentId);
+        return !IsComplete(package) ? report : new ProsperoAcceptanceReport { Checks = [.. report.Checks, .. CheckFiles(file, package)] };
+    }
 
-    /// <summary>
-    /// Validates a parsed package. When <paramref name="expectedContentId"/> is supplied (for
-    /// example a RIF or <c>param.json</c> content-id) the embedded content-id must match it.
-    /// </summary>
+    /// <summary>Checks the headers of a package that was read before.</summary>
+    /// <param name="package">The package.</param>
+    /// <param name="expectedContentId">The content ID that the package must have, or null for any.</param>
     public static ProsperoAcceptanceReport Validate(ProsperoPkg package, string? expectedContentId = null)
     {
         ArgumentNullException.ThrowIfNull(package);
         var checks = new List<ProsperoAcceptanceCheck>();
-
-        // 1. A bare metadata container (CNT) is not an installable image; a finalized (FIH) image is required.
-        ProsperoFihHeader? fih = package.Fih;
-        if (fih is null)
+        if (package.Fih is not { } first)
         {
-            checks.Add(Fail("Finalized image", "Package is a metadata (CNT) container, not a finalized (FIH) image; it cannot be mounted."));
+            checks.Add(Fail("Complete package", "This is only the container of a package. A console cannot install it."));
         }
         else
         {
-            checks.Add(Pass("Finalized image", $"Finalized {(fih.IsOfficial ? "retail" : "debug")} image (signed byte 0x{fih.SignedByte:X2})."));
-
-            // 2. FIH format version must be 3.
-            checks.Add(fih.IsSupportedFormatVersion
-                ? Pass("FIH format version", $"Version {fih.FormatVersion} (required: {ProsperoPkgLayout.FihRequiredFormatVersion}).")
-                : Fail("FIH format version", $"Version {fih.FormatVersion}; the mount path requires {ProsperoPkgLayout.FihRequiredFormatVersion}."));
-
-            // 3. The shared PFS image starts immediately after the FIH header region (0x10000).
-            checks.Add(fih.PfsImageOffset == (ulong)ProsperoPkgLayout.FihHeaderRegionSize
-                ? Pass("PFS image offset", $"0x{fih.PfsImageOffset:X}.")
-                : Warning("PFS image offset", $"0x{fih.PfsImageOffset:X} (expected 0x{ProsperoPkgLayout.FihHeaderRegionSize:X})."));
-
-            // 4. A nested PFS image must be present for the mount path to have anything to mount.
-            checks.Add(fih.PfsImageSize > 0
-                ? Pass("PFS image present", $"0x{fih.PfsImageSize:X} bytes.")
-                : Fail("PFS image present", "The shared PFS image size is zero."));
+            checks.Add(IsComplete(package) ? Pass("Complete package", $"The package is complete and signed for {(first.IsOfficial ? "the store" : "debugging")} (0x{first.SignedByte:X2}).")
+                : Fail("Complete package", package.Length <= package.ContainerOffset ? $"The file ends in front of its container. It is not complete, or it is the first part of a split package."
+                    : $"The file is not complete. It has {package.Length:N0} of at least {package.ContainerEnd:N0} bytes."));
+            checks.Add(Check("Format version", first.IsSupportedFormatVersion, ProsperoCheckStatus.Fail,
+                $"Version {first.FormatVersion}. The console needs version {ProsperoPkgLayout.FihRequiredFormatVersion}."));
+            checks.Add(Check("Place of the image", first.PfsImageOffset == ProsperoPkgLayout.FihHeaderRegionSize, ProsperoCheckStatus.Warning,
+                $"0x{first.PfsImageOffset:X}. Other packages have it at 0x{ProsperoPkgLayout.FihHeaderRegionSize:X}."));
+            checks.Add(Check("Image", first.PfsImageSize > 0, ProsperoCheckStatus.Fail, $"{first.PfsImageSize:N0} bytes."));
+            // Packages of the store have keys that the console gets with the license.
+            if (!first.IsOfficial)
+            {
+                checks.Add(Check("Fake-signed image", package.HasPlainImage, ProsperoCheckStatus.Warning, package.HasPlainImage
+                    ? "The image is not encrypted, so kstuff can read it."
+                    : "The image is encrypted. kstuff refuses the package. Only a console for developers can install it."));
+            }
         }
 
-        // 5. The embedded CNT must be parseable.
-        ProsperoPkgHeader? header = package.Header;
-        if (header is null)
+        if (package.Header is not { } header)
         {
-            checks.Add(Fail("Embedded CNT", "The embedded CNT metadata container could not be parsed."));
+            checks.Add(Fail("Container", "The container of the package cannot be read."));
+            return new ProsperoAcceptanceReport { Checks = checks };
         }
-        else
-        {
-            checks.Add(Pass("Embedded CNT", $"{package.Entries.Count} entries, {header.ScEntryCount} system entries."));
-
-            // 6. The EEKPFS key entry (id 0x20) must be present for the mount path to derive PFS keys.
-            bool hasImageKey = false;
-            foreach (ProsperoPkgEntry entry in package.Entries)
-            {
-                if (entry.Id == ProsperoEntryId.ImageKey) { hasImageKey = true; break; }
-            }
-            checks.Add(hasImageKey
-                ? Pass("EEKPFS key entry", "Image-key entry (0x20) present.")
-                : Fail("EEKPFS key entry", "No image-key entry (0x20); the mount path cannot derive PFS keys."));
-
-            // 7. Content-id must be present and, when an expected value is supplied, must match.
-            if (string.IsNullOrEmpty(header.ContentId))
-            {
-                checks.Add(Fail("Content-id", "The embedded CNT carries no content-id."));
-            }
-            else if (expectedContentId is { Length: > 0 } expected &&
-                     !string.Equals(header.ContentId, expected, StringComparison.Ordinal))
-            {
-                checks.Add(Fail("Content-id", $"Content-id '{header.ContentId}' does not match the expected '{expected}'."));
-            }
-            else
-            {
-                checks.Add(Pass("Content-id", header.ContentId));
-            }
-
-            // 8. Project the NpDrm content-info the mount gate consumes and report the derived
-            //    classification (title-id, drm/content type, patch kind, nested-image flag).
-            var info = ProsperoNpDrmContentInfo.FromPackage(package);
-            checks.Add(Pass("Content-info",
-                $"title-id={info.TitleId}, drm_type=0x{info.DrmType:X}, content_type=0x{info.ContentType:X}, " +
-                $"content_flags=0x{info.ContentFlags:X8}, patch={info.PatchKind}, nested={info.IsNestedImage}."));
-        }
-
+        checks.Add(Pass("Container", $"{package.Entries.Count} entries."));
+        bool hasKey = package.Entries.Any(entry => entry.Id == ProsperoEntryId.ImageKey);
+        checks.Add(Check("Image key", hasKey, ProsperoCheckStatus.Fail, hasKey ? "The container has the key of the image." : "The key of the image is missing."));
+        bool isExpected = string.IsNullOrEmpty(expectedContentId) || header.ContentId == expectedContentId;
+        checks.Add(Check("Content ID", header.ContentId.Length > 0 && isExpected, ProsperoCheckStatus.Fail,
+            header.ContentId.Length == 0 ? "The package has no content ID." : isExpected ? header.ContentId : $"The package has {header.ContentId} instead of {expectedContentId}."));
+        ProsperoNpDrmContentInfo info = ProsperoNpDrmContentInfo.FromPackage(package);
+        checks.Add(Pass("Content",
+            $"Title ID {info.TitleId}, license type 0x{info.DrmType:X}, content type 0x{info.ContentType:X}, flags 0x{info.ContentFlags:X8}, update: {info.PatchKind}."));
         return new ProsperoAcceptanceReport { Checks = checks };
     }
 
-    private static ProsperoAcceptanceCheck Pass(string name, string detail) =>
-        new() { Name = name, Status = ProsperoCheckStatus.Pass, Detail = detail };
+    /// <summary>Reads the complete package and compares it with its own checksums. This finds damaged downloads and copies.</summary>
+    /// <param name="path">The package.</param>
+    /// <param name="progress">Gets the number of checked bytes.</param>
+    /// <param name="cancellationToken">Stops the work.</param>
+    /// <remarks>The image of a package from the store is encrypted. Nothing in the package tells whether it is right.</remarks>
+    /// <exception cref="InvalidDataException">The file is not a PS5 package, or its headers are damaged.</exception>
+    public static ProsperoAcceptanceReport VerifyChecksums(string path, IProgress<long>? progress = null, CancellationToken cancellationToken = default)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        ProsperoPkg package = ProsperoPkgReader.Read(file);
+        return !IsComplete(package) ? Validate(package) : new ProsperoAcceptanceReport { Checks = [.. new ProsperoPkgChecksums(file, package).Check(progress, cancellationToken)] };
+    }
 
-    private static ProsperoAcceptanceCheck Warning(string name, string detail) =>
-        new() { Name = name, Status = ProsperoCheckStatus.Warning, Detail = detail };
+    private static bool IsComplete(ProsperoPkg package) => package.Header is not null && package.ContainerEnd > 0 && package.ContainerEnd <= package.Length;
 
-    private static ProsperoAcceptanceCheck Fail(string name, string detail) =>
-        new() { Name = name, Status = ProsperoCheckStatus.Fail, Detail = detail };
+    /// <summary>The files that a console reads before it installs a package.</summary>
+    private static IEnumerable<ProsperoAcceptanceCheck> CheckFiles(Stream file, ProsperoPkg package)
+    {
+        if (package.Entries.FirstOrDefault(entry => entry.Id == ProsperoEntryId.ParamJson) is not { } param)
+        {
+            yield return Fail("param.json", "The package has no param.json.");
+        }
+        else
+        {
+            string? id = null, problem = null;
+            try { id = ProsperoPackageParam.Read(ProsperoPkgReader.ReadEntry(file, package, param) ?? []).ContentId; }
+            catch (InvalidDataException ex) { problem = ex.Message; }
+            yield return problem is not null ? Fail("param.json", problem) : Check("param.json", id == package.Header!.ContentId, ProsperoCheckStatus.Warning,
+                id == package.Header.ContentId ? "It has the content ID of the package." : id!.Length == 0 ? "It has no content ID." : $"It has another content ID: {id}.");
+        }
+
+        // kstuff only reads licenses that were made for it. All other packages need the license of the store.
+        if (!package.HasPlainImage)
+            yield break;
+        if (package.Entries.FirstOrDefault(entry => entry.Id == ProsperoEntryId.LicenseDat) is not { } entry)
+        {
+            yield return Check("License", package.Header!.DrmType == 0, ProsperoCheckStatus.Fail,
+                package.Header.DrmType == 0 ? "The package needs no license." : "The license is missing.");
+        }
+        else if (ProsperoPkgReader.ReadEntry(file, package, entry, new string('0', 32)) is not { } license)
+        {
+            yield return new ProsperoAcceptanceCheck { Name = "License", Status = ProsperoCheckStatus.NotChecked, Detail = "The license is encrypted with a passcode that is not known." };
+        }
+        else
+        {
+            bool isRight = ProsperoLicenseFiles.IsTestLicense(license, out string? error);
+            yield return Check("License", isRight, ProsperoCheckStatus.Fail, isRight ? "kstuff accepts the license." : $"kstuff refuses the license. {error}");
+        }
+    }
+
+    private static ProsperoAcceptanceCheck Check(string name, bool isRight, ProsperoCheckStatus otherwise, string detail)
+        => new() { Name = name, Status = isRight ? ProsperoCheckStatus.Pass : otherwise, Detail = detail };
+
+    private static ProsperoAcceptanceCheck Pass(string name, string detail) => Check(name, true, ProsperoCheckStatus.Pass, detail);
+
+    private static ProsperoAcceptanceCheck Fail(string name, string detail) => Check(name, false, ProsperoCheckStatus.Fail, detail);
 }

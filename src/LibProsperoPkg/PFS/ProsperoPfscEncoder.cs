@@ -1,9 +1,7 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PFSC block encoder. A plain PFSC writer only emits a PFSC header with every block stored at full
-// size (no compression). This encoder produces per-block compression. The format it produces is
-// readable by LibProsperoPkg.PFS.ProsperoPfscReader.
+// Writes PFSC containers with zlib blocks. Blocks that do not get smaller are stored as they are.
 #nullable enable
 using LibProsperoPkg.Util;
 using System;
@@ -13,81 +11,66 @@ using System.IO.Compression;
 
 namespace LibProsperoPkg.PFS;
 
-/// <summary>
-/// Options controlling how a PFSC image is produced. Exposes the tunable
-/// surface for PFSC encoding (<c>--block-size</c>, <c>--compression-level</c>,
-/// <c>--threshold-gain</c>, <c>--min-compress-size</c>).
-/// </summary>
+/// <summary>The settings for a container.</summary>
 public sealed class ProsperoPfscEncoderOptions
 {
-    /// <summary>Logical PFSC block size. Must be a power of two between 4 KiB and 2 MiB. Default 64 KiB.</summary>
+    /// <summary>The size of a block: a power of two between 4 KiB and 2 MiB.</summary>
     public int BlockSize { get; set; } = 0x10000;
 
-    /// <summary>zlib compression level used for each block (default: maximum).</summary>
+    /// <summary>The level of zlib.</summary>
     public CompressionLevel CompressionLevel { get; set; } = CompressionLevel.SmallestSize;
 
-    /// <summary>
-    /// Minimum per-block gain percent (0-100) required to keep a block compressed.
-    /// A block whose gain is below this stays raw. Default 0 (keep any gain).
-    /// </summary>
+    /// <summary>A block is only packed when it gets smaller by so many percent.</summary>
     public int ThresholdGain { get; set; } = 0;
 
-    /// <summary>
-    /// Files smaller than this are stored raw (never PFSC-wrapped). Default 0.
-    /// </summary>
+    /// <summary>Smaller files are not put into a container.</summary>
     public long MinCompressSize { get; set; } = 0;
 
-    /// <summary>Validates the option values, throwing on anything out of range.</summary>
+    /// <summary>Checks the values.</summary>
+    /// <exception cref="ArgumentException">A value is not allowed.</exception>
     public void Validate()
     {
         if (BlockSize < 0x1000 || BlockSize > 0x200000)
-            throw new ArgumentOutOfRangeException(nameof(BlockSize), BlockSize, "Block size must be between 4096 and 2097152.");
+            throw new ArgumentOutOfRangeException(nameof(BlockSize), BlockSize, "The block size must be between 4096 and 2097152.");
         if ((BlockSize & (BlockSize - 1)) != 0)
-            throw new ArgumentException("Block size must be a power of two.", nameof(BlockSize));
+            throw new ArgumentException("The block size must be a power of two.", nameof(BlockSize));
         if (ThresholdGain < 0 || ThresholdGain > 100)
-            throw new ArgumentOutOfRangeException(nameof(ThresholdGain), ThresholdGain, "Threshold gain must be between 0 and 100.");
+            throw new ArgumentOutOfRangeException(nameof(ThresholdGain), ThresholdGain, "The percentage must be between 0 and 100.");
         if (MinCompressSize < 0)
-            throw new ArgumentOutOfRangeException(nameof(MinCompressSize), MinCompressSize, "Minimum compress size must be non-negative.");
+            throw new ArgumentOutOfRangeException(nameof(MinCompressSize), MinCompressSize, "The smallest size cannot be negative.");
     }
 }
 
-/// <summary>Statistics describing a completed PFSC encode.</summary>
+/// <summary>What <see cref="ProsperoPfscEncoder"/> wrote.</summary>
 public sealed class ProsperoPfscEncodeStats
 {
-    /// <summary>Logical (uncompressed) size of the source payload.</summary>
+    /// <summary>The size of the data before it was packed.</summary>
     public long RawSize { get; init; }
-    /// <summary>Size of the produced PFSC image (header + stored blocks).</summary>
+    /// <summary>The size of the container.</summary>
     public long EncodedSize { get; init; }
-    /// <summary>Total number of logical blocks.</summary>
+    /// <summary>The number of blocks.</summary>
     public long BlockCount { get; init; }
-    /// <summary>Number of blocks that were stored compressed.</summary>
+    /// <summary>The number of blocks that got smaller.</summary>
     public long CompressedBlocks { get; init; }
-    /// <summary>True when the payload was stored raw (no PFSC wrapper) because compression gave no benefit.</summary>
+    /// <summary>True when the data is not in a container, because it would not get smaller.</summary>
     public bool StoredRaw { get; init; }
-    /// <summary>Percentage saved relative to the raw size (negative if it grew).</summary>
+    /// <summary>The saved space in percent.</summary>
     public double GainPercent => RawSize == 0 ? 0.0 : (RawSize - EncodedSize) / (double)RawSize * 100.0;
 }
 
-/// <summary>
-/// Encodes raw data into a PFSC-compressed image. The header layout, offset
-/// table and per-block compress/raw decision follow the PFSC payload layout,
-/// and the output is decodable by <see cref="ProsperoPfscReader"/>.
-/// </summary>
+/// <summary>Writes containers. <see cref="ProsperoPfscReader"/> reads them.</summary>
 public static class ProsperoPfscEncoder
 {
-    /// <summary>The 4-byte PFSC magic ('P','F','S','C').</summary>
+    /// <summary>The first four bytes.</summary>
     public const uint Magic = 0x43534650;
 
-    // PFSC header constants (see ProsperoPfscReader).
+    // The header has a fixed size. Only a very long list of blocks makes it longer.
     private const int BlockOffsetsOffset = 0x400;
     private const int InitialDataOffset = 0x10000;
     private const int OffsetEntrySize = 8;
     private const int Unk8 = 6;
 
-    /// <summary>
-    /// Returns the PFSC header size (including any extra blocks needed for a
-    /// large offset table) for an image with <paramref name="blockCount"/> blocks.
-    /// </summary>
+    /// <summary>The size of the header with the list of the blocks.</summary>
     public static long HeaderSize(long blockCount, int blockSize)
     {
         if (blockCount < 0) throw new ArgumentOutOfRangeException(nameof(blockCount));
@@ -98,11 +81,7 @@ public static class ProsperoPfscEncoder
         return InitialDataOffset + extraBlocks * (long)blockSize;
     }
 
-    /// <summary>
-    /// Encodes <paramref name="raw"/> into a PFSC image returned as a byte array.
-    /// When compression yields no benefit (e.g. tiny or incompressible payloads)
-    /// the original bytes are returned unchanged and <c>StoredRaw</c> is set.
-    /// </summary>
+    /// <summary>Packs data in memory. Data that does not get smaller comes back as it is, see <see cref="ProsperoPfscEncodeStats.StoredRaw"/>.</summary>
     public static byte[] Encode(byte[] raw, ProsperoPfscEncoderOptions? options, out ProsperoPfscEncodeStats stats)
     {
         ArgumentNullException.ThrowIfNull(raw);
@@ -112,17 +91,12 @@ public static class ProsperoPfscEncoder
         return stats.StoredRaw ? raw : output.ToArray();
     }
 
-    /// <summary>
-    /// Streams a PFSC image of the first <paramref name="length"/> bytes of
-    /// <paramref name="input"/> into <paramref name="output"/>.
-    /// </summary>
-    /// <remarks>
-    /// <paramref name="output"/> must be seekable: the encoder reserves the
-    /// header, streams each block (holding only one block in memory at a time)
-    /// and then rewrites the header with the final offset table. This keeps the
-    /// memory footprint flat even for multi-gigabyte images.
-    /// </remarks>
-    /// <returns>Statistics describing the encode.</returns>
+    /// <summary>Packs a stream. Only a few blocks are in memory at the same time.</summary>
+    /// <param name="input">The data. It has to allow other places.</param>
+    /// <param name="length">The number of bytes to read.</param>
+    /// <param name="output">Gets the container. It has to allow other places, because the header is written at the end.</param>
+    /// <param name="options">The settings, or null for the default ones.</param>
+    /// <param name="progress">Gets the number of finished bytes.</param>
     public static ProsperoPfscEncodeStats Encode(Stream input, long length, Stream output, ProsperoPfscEncoderOptions? options = null, Action<long>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -135,7 +109,7 @@ public static class ProsperoPfscEncoder
 
         int blockSize = options.BlockSize;
 
-        // Tiny / below-threshold payloads are copied through verbatim.
+        // Small data is copied as it is.
         if (length == 0 || length < options.MinCompressSize)
         {
             CopyExact(input, output, length);
@@ -149,53 +123,54 @@ public static class ProsperoPfscEncoder
             };
         }
 
+        if (!input.CanSeek)
+            throw new ArgumentException("Input stream must be seekable.", nameof(input));
         long blockCount = (length + blockSize - 1) / blockSize;
         long headerSize = HeaderSize(blockCount, blockSize);
-        long outStart = output.Position;
+        long outStart = output.Position, inStart = input.Position;
 
         var offsets = new long[blockCount + 1];
         offsets[0] = headerSize;
 
-        // Reserve header space and stream blocks after it.
         output.Position = outStart + headerSize;
 
-        var blockBuf = new byte[blockSize];
+        // The blocks are read and written in their order and packed on all threads.
+        int threads = Environment.ProcessorCount;
+        var blocks = new byte[threads][];
+        var packed = new byte[threads][];
         long compressedBlocks = 0;
         long produced = 0;
-        for (long bi = 0; bi < blockCount; bi++)
+        for (long first = 0; first < blockCount; first += threads)
         {
-            int filled = ReadUpTo(input, blockBuf, 0, blockSize);
-            // Zero the padding tail so the logical block is deterministic.
-            if (filled < blockSize)
-                Array.Clear(blockBuf, filled, blockSize - filled);
-
-            byte[] compressed = Deflate(blockBuf, blockSize, options.CompressionLevel);
-            double gain = (blockSize - compressed.Length) / (double)blockSize * 100.0;
-            bool storeCompressed = compressed.Length < blockSize && gain >= options.ThresholdGain;
-
-            if (storeCompressed)
+            int count = (int)Math.Min(threads, blockCount - first);
+            for (int i = 0; i < count; i++)
             {
-                output.Write(compressed, 0, compressed.Length);
-                offsets[bi + 1] = offsets[bi] + compressed.Length;
-                compressedBlocks++;
+                // The last block is filled up with zeros.
+                blocks[i] = new byte[blockSize];
+                input.ReadExactly(blocks[i], 0, (int)Math.Min(blockSize, length - ((first + i) * blockSize)));
             }
-            else
+            ParallelWork.Run(count, threads, i => packed[i] = Deflate(blocks[i], options.CompressionLevel));
+            for (int i = 0; i < count; i++)
             {
-                output.Write(blockBuf, 0, blockSize);
-                offsets[bi + 1] = offsets[bi] + blockSize;
+                double gain = (blockSize - packed[i].Length) / (double)blockSize * 100.0;
+                bool isPacked = packed[i].Length < blockSize && gain >= options.ThresholdGain;
+                byte[] block = isPacked ? packed[i] : blocks[i];
+                output.Write(block);
+                offsets[first + i + 1] = offsets[first + i] + block.Length;
+                compressedBlocks += isPacked ? 1 : 0;
             }
-            produced += filled;
+            produced = Math.Min(length, (first + count) * blockSize);
             progress?.Invoke(produced);
         }
 
         long encodedSize = offsets[blockCount];
 
-        // If nothing compressed, or the wrapper is not smaller, fall back to raw.
+        // Without a gain the data is copied as it is.
         if (compressedBlocks == 0 || encodedSize >= length)
         {
             output.Position = outStart;
             output.SetLength(outStart);
-            input.Position = 0; // caller-provided substreams start at 0
+            input.Position = inStart;
             CopyExact(input, output, length);
             return new ProsperoPfscEncodeStats
             {
@@ -207,7 +182,6 @@ public static class ProsperoPfscEncoder
             };
         }
 
-        // Rewrite the header now that the offset table is known.
         output.Position = outStart;
         WriteHeader(output, blockSize, headerSize, blockCount, offsets);
         output.Position = outStart + encodedSize;
@@ -240,13 +214,12 @@ public static class ProsperoPfscEncoder
             s.WriteInt64LE(offsets[(int)i]);
     }
 
-    // Produces a zlib stream (2-byte header + raw DEFLATE + adler32 trailer). ProsperoPfscReader skips
-    // the 2-byte header and inflates the remainder with a raw DeflateStream, ignoring the trailing checksum.
-    private static byte[] Deflate(byte[] data, int count, CompressionLevel level)
+    // A block is a zlib stream with its header of 2 bytes and its checksum.
+    private static byte[] Deflate(byte[] data, CompressionLevel level)
     {
-        using var ms = new MemoryStream(count);
+        using var ms = new MemoryStream(data.Length);
         using (var zs = new ZLibStream(ms, level, leaveOpen: true))
-            zs.Write(data, 0, count);
+            zs.Write(data);
         return ms.ToArray();
     }
 
@@ -271,31 +244,9 @@ public static class ProsperoPfscEncoder
         {
             int toRead = (int)Math.Min(remaining, buf.Length);
             int n = ReadUpTo(input, buf, 0, toRead);
-            if (n == 0) throw new EndOfStreamException("Unexpected end of input while copying raw payload.");
+            if (n == 0) throw new EndOfStreamException("The image is shorter than expected.");
             output.Write(buf, 0, n);
             remaining -= n;
         }
-    }
-
-    /// <summary>
-    /// Returns true when a file should be kept raw (never PFSC-compressed)
-    /// because it is an executable/already-packed payload.
-    /// </summary>
-    /// <param name="fileName">The base file name (e.g. <c>eboot.bin</c>).</param>
-    /// <param name="relativePath">The file's path within the image (e.g. <c>sce_module/foo.prx</c>).</param>
-    public static bool ShouldSkipExecutableCompression(string fileName, string relativePath)
-    {
-        string name = (fileName ?? string.Empty).ToLowerInvariant();
-        string path = (relativePath ?? string.Empty).ToLowerInvariant().Replace('\\', '/');
-        return (name.StartsWith("eboot", StringComparison.Ordinal) && name.EndsWith(".bin", StringComparison.Ordinal))
-            || (name.StartsWith("param", StringComparison.Ordinal) && name.EndsWith(".sfx", StringComparison.Ordinal))
-            || name.EndsWith(".prx", StringComparison.Ordinal)
-            || name.EndsWith(".sprx", StringComparison.Ordinal)
-            || name.EndsWith(".json", StringComparison.Ordinal)
-            || name.EndsWith(".txt", StringComparison.Ordinal)
-            || name.EndsWith(".png", StringComparison.Ordinal)
-            || name.EndsWith("keystone", StringComparison.Ordinal)
-            || path.Contains("sce_module", StringComparison.Ordinal)
-            || path.Contains("sce_sys", StringComparison.Ordinal);
     }
 }

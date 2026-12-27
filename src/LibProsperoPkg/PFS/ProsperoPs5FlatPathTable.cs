@@ -1,15 +1,6 @@
-// LibProsperoPkg - A library for building and inspecting PS5 packages.
-// Copyright (C) 2026 SvenGDK
-//
-// ---------------------------------------------------------------------------------------------------
-// PS5 "\x7fFLT" flat-path-table (inode_flat_path_table / apr_flat_path_table) builder and path
-// hash. Uses a custom three-lane Keccak-ish sponge over the uppercased path (leading slash stripped,
-// ASCII, no NUL) keyed with two hardcoded global 64-bit seeds, and a 0x40-byte header plus
-// 16-byte {hash, packed} entries sorted ascending by hash.
-//
-// This is the PS5 nwonly inner-image flat path table; it is distinct from the legacy hashmap-style
-// <see cref="ProsperoFlatPathTable"/> used by the older signed-image path.
-// ---------------------------------------------------------------------------------------------------
+// The two tables in the inner image of a package with the hash of every path: inode_flat_path_table has the numbers of the
+// nodes, and apr_flat_path_table has the sizes of the files. They start with a header of 64 bytes ("\x7FFLT"). Behind it are
+// 16 bytes for each path, sorted by the hash. The older table of other images is in ProsperoFlatPathTable.
 #nullable enable
 using System;
 using System.Buffers.Binary;
@@ -19,22 +10,18 @@ using System.Text;
 
 namespace LibProsperoPkg.PFS;
 
-/// <summary>
-/// The PS5 <c>\x7fFLT</c> flat-path-table format (inode / apr variants) and its path hash for a
-/// given inner-image file tree.
-/// </summary>
+/// <summary>Makes the tables of an inner image with the hashes of all paths. See the file header.</summary>
 public static class ProsperoPs5FlatPathTable
 {
-    // Hardcoded global seeds and round constant. The seeds are written before hashing and are not
-    // per-image values.
+    // The start values and the constant of the hash. They are the same for all packages.
     private const ulong Seed0 = 0x92ca8aab26a24f51UL;
     private const ulong Seed1 = 0x09bbb761a41bc44dUL;
     private const ulong RoundConst = 0x8000000080008081UL;
 
-    /// <summary>The 0x40-byte FLT header size; entries begin here.</summary>
+    /// <summary>The size of the header.</summary>
     public const int HeaderSize = 0x40;
 
-    /// <summary>The fixed 16-byte "seed" stored in the header at +0x30 (the two global seeds, little-endian).</summary>
+    /// <summary>The start values as they are in the header, at 0x30.</summary>
     public static readonly byte[] HeaderSeed =
     {
         0x51, 0x4f, 0xa2, 0x26, 0xab, 0x8a, 0xca, 0x92,
@@ -44,10 +31,7 @@ public static class ProsperoPs5FlatPathTable
     private static ulong Rotl(ulong x, int n) => (x << n) | (x >> (64 - n));
     private static ulong Rotr(ulong x, int n) => (x >> n) | (x << (64 - n));
 
-    /// <summary>
-    /// Computes the PS5 flat-path-table 64-bit hash of a filesystem path. The path is uppercased and its
-    /// leading <c>/</c> is stripped (e.g. <c>/sce_sys/keystone</c> → <c>SCE_SYS/KEYSTONE</c>) before hashing.
-    /// </summary>
+    /// <summary>The hash of a path. Upper and lower case are the same, and the "/" at the start does not count.</summary>
     public static ulong HashPath(string path)
     {
         if (path.Length > 0 && path[0] == '/')
@@ -55,7 +39,7 @@ public static class ProsperoPs5FlatPathTable
         return HashBytes(Encoding.ASCII.GetBytes(path.ToUpperInvariant()));
     }
 
-    /// <summary>The raw hash over exact bytes using the three-lane Keccak-ish sponge.</summary>
+    /// <summary>The hash of data.</summary>
     public static ulong HashBytes(ReadOnlySpan<byte> str)
     {
         int len = str.Length;
@@ -90,13 +74,13 @@ public static class ProsperoPs5FlatPathTable
         return (~Rotl(u18, 11) & Rotr(u11, 5)) ^ Rotr(u17, 11) ^ RoundConst;
     }
 
-    /// <summary>One flat-path-table entry: a path hash and the packed 64-bit payload.</summary>
+    /// <summary>A row of a table.</summary>
     public readonly struct Entry
     {
-        /// <summary>The path hash (table key; entries are sorted ascending by this value).</summary>
+        /// <summary>The hash of the path. The rows are sorted by it.</summary>
         public readonly ulong Hash;
 
-        /// <summary>The packed payload (inode/size in the low bits, flag bits 30/31, value in bits 40+).</summary>
+        /// <summary>The value, see <see cref="PackInodeEntry(uint, bool, bool, uint)"/> and <see cref="PackAprEntry"/>.</summary>
         public readonly ulong Packed;
 
         public Entry(ulong hash, ulong packed)
@@ -106,33 +90,32 @@ public static class ProsperoPs5FlatPathTable
         }
     }
 
-    // Packed payload flag bits.
+    // Bits of the value.
+    private const ulong FlagEmpty = 0x20000000UL;     // bit 29: the file has no content
     private const ulong FlagDirectory = 0x40000000UL; // bit 30: node is a directory
     private const ulong FlagSubtree = 0x80000000UL;   // bit 31: node is outside the apr (top-level file) set
     private const ulong DirValue = 0xffffffUL;        // directories store 0xffffff in the value field (bits 40+)
 
-    /// <summary>
-    /// Packs an <c>inode_flat_path_table</c> payload: low 24 bits = inode number, bit 30 = directory,
-    /// bit 31 = subtree (non-apr) node, bits 40+ = the node's afid (0xffffff for directories).
-    /// </summary>
+    /// <summary>A value of inode_flat_path_table: the number of the node, two marks, and the number of the file in the upper bits.</summary>
     public static ulong PackInodeEntry(uint inode, bool isDirectory, bool isSubtree, uint afid)
+        => PackInodeEntry(inode, isDirectory, isSubtree, afid, isEmpty: false);
+
+    /// <summary>The same with a mark for files without content.</summary>
+    public static ulong PackInodeEntry(uint inode, bool isDirectory, bool isSubtree, uint afid, bool isEmpty)
     {
         ulong packed = inode & 0xffffffUL;
+        if (isEmpty) packed |= FlagEmpty;
         if (isDirectory) packed |= FlagDirectory;
         if (isSubtree) packed |= FlagSubtree;
         packed |= (isDirectory ? DirValue : afid) << 40;
         return packed;
     }
 
-    /// <summary>
-    /// Packs an <c>apr_flat_path_table</c> payload: low 40 bits = the file's uncompressed size, bits 40+ = afid.
-    /// </summary>
+    /// <summary>A value of apr_flat_path_table: the size of the file, and the number of the file in the upper bits.</summary>
     public static ulong PackAprEntry(long uncompressedSize, uint afid)
         => ((ulong)uncompressedSize & 0xffffffffffUL) | ((ulong)afid << 40);
 
-    /// <summary>
-    /// Serializes a flat-path-table (header + entries sorted ascending by hash) to <paramref name="s"/>.
-    /// </summary>
+    /// <summary>Writes a table into a stream.</summary>
     public static void Write(Stream s, IEnumerable<Entry> entries)
     {
         var list = new List<Entry>(entries);
@@ -158,7 +141,7 @@ public static class ProsperoPs5FlatPathTable
         }
     }
 
-    /// <summary>Serializes a flat-path-table to a new byte array.</summary>
+    /// <summary>Makes a table.</summary>
     public static byte[] ToBytes(IEnumerable<Entry> entries)
     {
         using var ms = new MemoryStream();

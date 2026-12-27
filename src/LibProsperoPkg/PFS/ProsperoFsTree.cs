@@ -1,8 +1,9 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PFS image structures, builder and reader primitives.
+// The files and folders that ProsperoPfsBuilder writes into an image.
 #nullable disable
+using LibProsperoPkg.Util;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -147,28 +148,8 @@ public class ProsperoFsFile : ProsperoFsNode
     public ProsperoFsFile(string origFileName)
     {
         Write = s => { using (var f = File.OpenRead(origFileName)) f.CopyTo(s); };
-        Size = new FileInfo(origFileName).Length;
+        Size = InputFile.SizeOf(origFileName);
         _compressedSize = Size;
-    }
-
-    /// <summary>
-    /// Creates an FSFile that represents the PFS image that will be created by the given PfsBuilder.
-    /// Useful for creating the pfs_image.dat file within an outer PFS.
-    /// You need to set the inode and parent.
-    /// </summary>
-    /// <param name="b">the PfsBuilder that this file represents</param>
-    public ProsperoFsFile(ProsperoPfsBuilder b)
-    {
-        var pfsc = new ProsperoPfscWriter(b.CalculatePfsSize());
-        Write = s =>
-        {
-            pfsc.WritePFSCHeader(s);
-            b.WriteImage(new Util.OffsetStream(s, s.Position));
-        };
-        _compressedSize = b.CalculatePfsSize();
-        Size = _compressedSize + pfsc.HeaderSize;
-        name = "pfs_image.dat";
-        Compress = true;
     }
 
     /// <summary>
@@ -192,8 +173,4 @@ public class ProsperoFsFile : ProsperoFsNode
     /// Call this to write the file to a stream.
     /// </summary>
     public readonly Action<Stream> Write;
-    /// <summary>
-    /// Flag for PFSC encoded files
-    /// </summary>
-    public bool Compress = false;
 }

@@ -1,12 +1,8 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// UCP container codec. The trophy and user-data-system components of a PS5 package are shipped as
-// UCP archives (sce_sys/trophy2/trophyNN.ucp and sce_sys/uds/udsNN.ucp): a flat set of named blobs
-// (icons, PNG assets, JSON definition/metadata files) wrapped in a self-describing table plus a
-// whole-file SHA-1 digest. The consumer reads entries through the table and re-validates the digest,
-// so any self-consistent archive with a correct digest is accepted.
-
+// Reads and writes UCP archives, which have the files of trophies and activities (sce_sys/trophy2/trophyNN.ucp and
+// sce_sys/uds/udsNN.ucp). The console checks the SHA-1 digest in the header.
 #nullable enable
 using System;
 using System.Buffers.Binary;
@@ -18,34 +14,23 @@ using System.Text;
 
 namespace LibProsperoPkg.Content;
 
-/// <summary>One named blob inside a <see cref="ProsperoUcp"/> archive.</summary>
-/// <param name="Name">The entry name (no path separators; at most 32 bytes).</param>
-/// <param name="Data">The raw entry bytes.</param>
+/// <summary>A file in an archive.</summary>
+/// <param name="Name">The name, up to 32 bytes and without folders.</param>
+/// <param name="Data">The data.</param>
 public sealed record UcpEntry(string Name, byte[] Data);
 
 /// <summary>
-/// Reader and producer for the UCP archive format used by the trophy and user-data-system components
-/// of a PS5 package.
+/// Reads and writes archives. All numbers are big-endian. The header has 0x60 bytes: 0xB228C60A, the version 1, the size of the
+/// file (8 bytes), the number of files, the size of a row (0x40), and at 0x1C the SHA-1 digest of the archive, which counts as
+/// zeros itself. Then follow a row for each file with its name, place and size, and the data in the order of the names. Up to 16
+/// zeros are behind each file, so that the next one starts at a multiple of 16.
 /// </summary>
-/// <remarks>
-/// Layout (big-endian scalars):
-/// <list type="bullet">
-/// <item>Header, 0x60 bytes: 0x00 u32 magic <c>0xB228C60A</c>; 0x04 u32 version (1); 0x08 u64 total
-/// file size; 0x10 u32 entry count; 0x14 u32 entry-record size (0x40); 0x18 u32 zero; 0x1C 20-byte
-/// SHA-1 digest; 0x30..0x60 reserved zero.</item>
-/// <item>Entry table at 0x60, one 0x40-byte record per entry: 32-byte name (NUL-padded), u64 offset,
-/// u64 size, 16 reserved bytes.</item>
-/// <item>Blob region: entries in ascending name order, each blob followed by padding to the next
-/// 16-byte boundary (a full 16 bytes when the end is already aligned); the file size is padded the
-/// same way. The digest covers the whole file with the digest field held zero.</item>
-/// </list>
-/// </remarks>
 public static class ProsperoUcp
 {
-    /// <summary>Archive magic (big-endian) at file offset 0x00.</summary>
+    /// <summary>The first four bytes.</summary>
     public const uint Magic = 0xB228C60A;
 
-    /// <summary>Format version at file offset 0x04.</summary>
+    /// <summary>The version of the format.</summary>
     public const uint Version = 1;
 
     private const int HeaderSize = 0x60;
@@ -57,12 +42,12 @@ public static class ProsperoUcp
     private const int DigestSize = 20;
     private const int BlobAlignment = 0x10;
 
-    /// <summary>Returns whether the buffer begins with a UCP header.</summary>
+    /// <summary>True when the data starts like an archive.</summary>
     public static bool IsUcp(ReadOnlySpan<byte> data) =>
         data.Length >= HeaderSize && BinaryPrimitives.ReadUInt32BigEndian(data) == Magic;
 
-    /// <summary>Reads the entry list from a UCP archive.</summary>
-    /// <exception cref="InvalidDataException">The buffer is not a structurally valid archive.</exception>
+    /// <summary>Reads the files of an archive.</summary>
+    /// <exception cref="InvalidDataException">The data is not an archive, or it is damaged.</exception>
     public static IReadOnlyList<UcpEntry> Read(ReadOnlySpan<byte> data)
     {
         if (!Validate(data, out var error))
@@ -83,8 +68,8 @@ public static class ProsperoUcp
         return entries;
     }
 
-    /// <summary>Builds a UCP archive from a set of named blobs.</summary>
-    /// <exception cref="ArgumentException">A name is empty, duplicated, or longer than the name field.</exception>
+    /// <summary>Makes an archive.</summary>
+    /// <exception cref="ArgumentException">A name is empty or too long, or it is there twice.</exception>
     public static byte[] Build(IEnumerable<UcpEntry> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
@@ -96,18 +81,18 @@ public static class ProsperoUcp
         {
             string name = ordered[i].Name;
             if (string.IsNullOrEmpty(name))
-                throw new ArgumentException("A UCP entry name must not be empty.", nameof(entries));
+                throw new ArgumentException("A file for the archive has no name.", nameof(entries));
+            if (name.AsSpan().ContainsAnyExceptInRange(' ', '~'))
+                throw new ArgumentException($"'{name}' cannot be in the archive. Names can only have printable ASCII characters.", nameof(entries));
             byte[] nb = Encoding.Latin1.GetBytes(name);
             if (nb.Length > NameFieldSize)
-                throw new ArgumentException($"UCP entry name '{name}' exceeds {NameFieldSize} bytes.", nameof(entries));
+                throw new ArgumentException($"'{name}' cannot be in the archive. Names have at most {NameFieldSize} characters.", nameof(entries));
             if (!seen.Add(name))
-                throw new ArgumentException($"Duplicate UCP entry name '{name}'.", nameof(entries));
+                throw new ArgumentException($"'{name}' is there twice.", nameof(entries));
             names[i] = nb;
         }
 
-        // Lay out the blob region: the first blob starts right after the entry table (already
-        // 16-aligned); each following blob starts at the next 16-byte boundary past the previous
-        // blob's end. The total file size is padded the same way.
+        // Each file starts at a multiple of 16. There is at least one byte between two files.
         var offsets = new long[ordered.Length];
         long cursor = HeaderSize + (long)ordered.Length * EntryRecordSize;
         for (int i = 0; i < ordered.Length; i++)
@@ -138,48 +123,42 @@ public static class ProsperoUcp
         return buffer;
     }
 
-    /// <summary>
-    /// Builds a UCP archive from the top-level files of a directory, using each file name as the entry
-    /// name. Subdirectories are ignored.
-    /// </summary>
+    /// <summary>Makes an archive from the files of a folder. Folders in it are left out.</summary>
     public static byte[] BuildFromDirectory(string directory)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         if (!Directory.Exists(directory))
-            throw new DirectoryNotFoundException($"UCP source directory not found: {directory}");
+            throw new DirectoryNotFoundException($"The folder {directory} does not exist.");
         var entries = Directory.EnumerateFiles(directory)
             .Select(p => new UcpEntry(Path.GetFileName(p), File.ReadAllBytes(p)));
         return Build(entries);
     }
 
-    /// <summary>
-    /// Validates the header and entry table of a UCP archive. Does not verify the digest; use
-    /// <see cref="VerifyDigest"/> for that.
-    /// </summary>
+    /// <summary>Checks the header and the rows. <see cref="VerifyDigest"/> checks the digest.</summary>
     public static bool Validate(ReadOnlySpan<byte> data, out string? error)
     {
-        if (data.Length < HeaderSize) { error = "Buffer is smaller than a UCP header."; return false; }
-        if (BinaryPrimitives.ReadUInt32BigEndian(data) != Magic) { error = "Bad UCP magic."; return false; }
-        if (BinaryPrimitives.ReadUInt32BigEndian(data[4..]) != Version) { error = "Unsupported UCP version."; return false; }
+        if (data.Length < HeaderSize) { error = "The file is too small for a UCP archive."; return false; }
+        if (BinaryPrimitives.ReadUInt32BigEndian(data) != Magic) { error = "This is not a UCP archive."; return false; }
+        if (BinaryPrimitives.ReadUInt32BigEndian(data[4..]) != Version) { error = "The archive has an unknown version."; return false; }
 
         ulong total = BinaryPrimitives.ReadUInt64BigEndian(data[8..]);
-        if (total != (ulong)data.Length) { error = $"UCP size field ({total}) does not match buffer length ({data.Length})."; return false; }
+        if (total != (ulong)data.Length) { error = $"The archive is not complete. It should have {total:N0} bytes, but it has {data.Length:N0}."; return false; }
 
         uint recSize = BinaryPrimitives.ReadUInt32BigEndian(data[RecordSizeOffset..]);
-        if (recSize != EntryRecordSize) { error = $"Unexpected UCP entry-record size {recSize}."; return false; }
+        if (recSize != EntryRecordSize) { error = "The archive is damaged. The rows of its table have an unknown size."; return false; }
 
         long count = BinaryPrimitives.ReadUInt32BigEndian(data[CountOffset..]);
         long tableEnd = HeaderSize + count * EntryRecordSize;
-        if (tableEnd > data.Length) { error = "UCP entry table overruns the buffer."; return false; }
+        if (tableEnd > data.Length) { error = "The archive is damaged. Its table goes beyond its end."; return false; }
 
         for (int i = 0; i < count; i++)
         {
             int rec = HeaderSize + i * EntryRecordSize;
             ulong off = BinaryPrimitives.ReadUInt64BigEndian(data[(rec + NameFieldSize)..]);
             ulong size = BinaryPrimitives.ReadUInt64BigEndian(data[(rec + NameFieldSize + 8)..]);
-            if (off < (ulong)tableEnd || off + size > total)
+            if (off < (ulong)tableEnd || off > total || size > total - off)
             {
-                error = $"UCP entry {i} range [{off},{off + size}) is outside the blob region.";
+                error = $"The archive is damaged. File {i + 1} is not inside of it.";
                 return false;
             }
         }
@@ -187,7 +166,7 @@ public static class ProsperoUcp
         return true;
     }
 
-    /// <summary>Recomputes the stored SHA-1 digest and reports whether it matches.</summary>
+    /// <summary>True when the digest is right.</summary>
     public static bool VerifyDigest(ReadOnlySpan<byte> data)
     {
         if (data.Length < HeaderSize) return false;
@@ -200,14 +179,11 @@ public static class ProsperoUcp
         return calc.SequenceEqual(stored);
     }
 
-    /// <summary>
-    /// Returns a copy of the archive with its SHA-1 digest recomputed, correcting a stale or wrong
-    /// digest without touching the entry data.
-    /// </summary>
+    /// <summary>A copy of an archive with the right digest. The console refuses edited archives with the old one.</summary>
     public static byte[] WithRepairedDigest(ReadOnlySpan<byte> data)
     {
         if (!IsUcp(data))
-            throw new InvalidDataException("Buffer is not a UCP archive.");
+            throw new InvalidDataException("This is not a UCP archive.");
         byte[] copy = data.ToArray();
         WriteDigest(copy);
         return copy;
@@ -221,6 +197,6 @@ public static class ProsperoUcp
         digest.CopyTo(buffer.AsSpan(DigestOffset));
     }
 
-    // Next 16-byte boundary strictly greater than value (a full 16 bytes when already aligned).
+    // The next multiple of 16. It is always larger than the value.
     private static long AlignUpStrict(long value) => ((value / BlobAlignment) + 1) * BlobAlignment;
 }

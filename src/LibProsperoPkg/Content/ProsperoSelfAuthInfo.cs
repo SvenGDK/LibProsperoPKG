@@ -1,14 +1,8 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// SELF authentication-info sidecar (*.auth_info): a fixed 0x88-byte record that pairs with a SELF
-// module and carries the program authority id together with the capability and attribute words the
-// runtime consults for the module. It is distinct from the in-SELF extended-info authority id
-// (see ProsperoFself.SelfExtInfo): a fake-self carries a 0x31.. id in its extended info while its
-// paired sidecar may carry a genuine 0x45.. authority for the original module. The runtime retrieves
-// the same record for a running module through a kernel query that fills a 0x88-byte buffer; this
-// type reads, validates, builds, and round-trips the on-disk sidecar form of that record.
-
+// The rights of a program as a file of their own (*.auth_info, 0x88 bytes): its authority ID, capabilities and
+// attributes. Tools that dump programs write such files. ProsperoFself can put the rights into a signed program.
 #nullable enable
 using System;
 using System.Buffers.Binary;
@@ -17,49 +11,41 @@ using System.IO;
 
 namespace LibProsperoPkg.Content;
 
-/// <summary>The authority-id category, taken from the top byte of the program authority id.</summary>
+/// <summary>The kind of an authority ID. It is the first byte of the ID.</summary>
 public enum ProsperoAuthorityCategory : byte
 {
-    /// <summary>An id whose category byte is none of the known values.</summary>
+    /// <summary>An unknown kind.</summary>
     Unknown = 0x00,
 
-    /// <summary>Fake authority (debug / fake-self modules), category byte 0x31.</summary>
+    /// <summary>Programs that other tools have fake-signed, 0x31.</summary>
     Fake = 0x31,
 
-    /// <summary>Genuine authority carried by an <c>auth_info</c> sidecar, category byte 0x45.</summary>
+    /// <summary>Fake-signed programs of the publishing tools and of this library, 0x41.</summary>
+    Test = 0x41,
+
+    /// <summary>Programs of the store, 0x45.</summary>
     Genuine = 0x45,
 
-    /// <summary>Privileged system authority, category byte 0x48.</summary>
+    /// <summary>Programs of the console with special rights, 0x48.</summary>
     PrivilegedSystem = 0x48,
 }
 
 /// <summary>
-/// A parsed SELF authentication-info sidecar (<c>*.auth_info</c>), a fixed 0x88-byte record.
+/// The rights of a program: its authority ID, four numbers for its capabilities, four for its attributes, and 64 bytes that are
+/// mostly zeros. The rights belong to a certain program, so the library never makes them up.
 /// </summary>
-/// <remarks>
-/// Layout (little-endian scalars):
-/// <list type="table">
-/// <item><term>0x00</term><description>program authority id (<c>paid</c>), 8 bytes.</description></item>
-/// <item><term>0x08</term><description>capability words, four 64-bit values (0x20 bytes).</description></item>
-/// <item><term>0x28</term><description>attribute words, four 64-bit values (0x20 bytes).</description></item>
-/// <item><term>0x48</term><description>reserved tail, 0x40 bytes.</description></item>
-/// </list>
-/// The record is structural: the capability and attribute words are grants issued for the original
-/// module and are copied verbatim when a sidecar is carried alongside a module. This type never
-/// synthesizes a grant; <see cref="Create"/> takes whatever material the caller supplies.
-/// </remarks>
 public sealed class ProsperoSelfAuthInfo
 {
-    /// <summary>The fixed size of an authentication-info record, in bytes.</summary>
+    /// <summary>The size of the file.</summary>
     public const int Size = 0x88;
 
-    /// <summary>The number of 64-bit capability words.</summary>
+    /// <summary>The number of values for the capabilities.</summary>
     public const int CapabilityWordCount = 4;
 
-    /// <summary>The number of 64-bit attribute words.</summary>
+    /// <summary>The number of values for the attributes.</summary>
     public const int AttributeWordCount = 4;
 
-    /// <summary>The size of the reserved tail, in bytes.</summary>
+    /// <summary>The size of the last part.</summary>
     public const int ReservedSize = 0x40;
 
     private const int PaidOffset = 0x00;
@@ -79,28 +65,29 @@ public sealed class ProsperoSelfAuthInfo
         _reserved = reserved;
     }
 
-    /// <summary>The program authority id (<c>paid</c>) at offset 0x00.</summary>
+    /// <summary>The authority ID.</summary>
     public ulong Paid { get; }
 
-    /// <summary>The program authority id, exposed under the name used by the SELF extended info.</summary>
+    /// <summary>The authority ID, with the same name as in <see cref="SelfExtInfo"/>.</summary>
     public ulong AuthorityId => Paid;
 
-    /// <summary>The four 64-bit capability words at offset 0x08.</summary>
+    /// <summary>The capabilities, at 0x08.</summary>
     public IReadOnlyList<ulong> Capabilities => _capabilities;
 
-    /// <summary>The four 64-bit attribute words at offset 0x28.</summary>
+    /// <summary>The attributes, at 0x28.</summary>
     public IReadOnlyList<ulong> Attributes => _attributes;
 
-    /// <summary>The 0x40-byte reserved tail at offset 0x48.</summary>
+    /// <summary>The last part, at 0x48.</summary>
     public ReadOnlySpan<byte> Reserved => _reserved;
 
-    /// <summary>The category taken from the top byte of <see cref="Paid"/>.</summary>
+    /// <summary>The kind of the authority ID.</summary>
     public ProsperoAuthorityCategory Category
     {
         get
         {
             byte top = (byte)(Paid >> 56);
             return top is (byte)ProsperoAuthorityCategory.Fake
+                or (byte)ProsperoAuthorityCategory.Test
                 or (byte)ProsperoAuthorityCategory.Genuine
                 or (byte)ProsperoAuthorityCategory.PrivilegedSystem
                 ? (ProsperoAuthorityCategory)top
@@ -108,24 +95,24 @@ public sealed class ProsperoSelfAuthInfo
         }
     }
 
-    /// <summary>Whether the authority id carries the fake-authority category byte (0x31).</summary>
-    public bool IsFakeAuthority => Category == ProsperoAuthorityCategory.Fake;
+    /// <summary>True for a fake-signed program (0x31 or 0x41).</summary>
+    public bool IsFakeAuthority => Category is ProsperoAuthorityCategory.Fake or ProsperoAuthorityCategory.Test;
 
-    /// <summary>Whether the authority id carries the genuine-authority category byte (0x45).</summary>
+    /// <summary>True for a program of the store (0x45).</summary>
     public bool IsGenuineAuthority => Category == ProsperoAuthorityCategory.Genuine;
 
-    /// <summary>Whether the authority id carries the privileged-system category byte (0x48).</summary>
+    /// <summary>True for a program of the console with special rights (0x48).</summary>
     public bool IsPrivilegedSystem => Category == ProsperoAuthorityCategory.PrivilegedSystem;
 
-    /// <summary>Returns whether the buffer is large enough to hold an authentication-info record.</summary>
+    /// <summary>True when the data is large enough.</summary>
     public static bool IsAuthInfo(ReadOnlySpan<byte> data) => data.Length >= Size;
 
-    /// <summary>Parses an authentication-info record from the start of a buffer.</summary>
-    /// <exception cref="InvalidDataException">The buffer is shorter than <see cref="Size"/>.</exception>
+    /// <summary>Reads the rights from the start of the data.</summary>
+    /// <exception cref="InvalidDataException">There are not enough bytes.</exception>
     public static ProsperoSelfAuthInfo Parse(ReadOnlySpan<byte> data)
     {
         if (data.Length < Size)
-            throw new InvalidDataException($"Authentication-info record must be at least 0x{Size:X} bytes, got 0x{data.Length:X}.");
+            throw new InvalidDataException($"The file with the rights needs {Size} bytes. It has {data.Length}.");
 
         ulong paid = BinaryPrimitives.ReadUInt64LittleEndian(data[PaidOffset..]);
 
@@ -142,8 +129,8 @@ public sealed class ProsperoSelfAuthInfo
         return new ProsperoSelfAuthInfo(paid, capabilities, attributes, reserved);
     }
 
-    /// <summary>Reads an authentication-info record from the current position of a stream.</summary>
-    /// <exception cref="InvalidDataException">The stream holds fewer than <see cref="Size"/> bytes.</exception>
+    /// <summary>Reads the rights from the current place of a stream.</summary>
+    /// <exception cref="InvalidDataException">There are not enough bytes.</exception>
     public static ProsperoSelfAuthInfo Read(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
@@ -153,13 +140,13 @@ public sealed class ProsperoSelfAuthInfo
         {
             int n = stream.Read(buffer, read, Size - read);
             if (n == 0)
-                throw new InvalidDataException($"Stream ended before a 0x{Size:X}-byte authentication-info record was read.");
+                throw new InvalidDataException($"The file with the rights is not complete. It needs {Size} bytes.");
             read += n;
         }
         return Parse(buffer);
     }
 
-    /// <summary>Reads an authentication-info record from a <c>*.auth_info</c> file.</summary>
+    /// <summary>Reads a <c>*.auth_info</c> file.</summary>
     public static ProsperoSelfAuthInfo ReadFile(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
@@ -167,12 +154,12 @@ public sealed class ProsperoSelfAuthInfo
         return Read(fs);
     }
 
-    /// <summary>Builds an authentication-info record from supplied fields.</summary>
-    /// <param name="paid">The program authority id.</param>
-    /// <param name="capabilities">Up to four 64-bit capability words; fewer are zero-extended.</param>
-    /// <param name="attributes">Up to four 64-bit attribute words; fewer are zero-extended.</param>
-    /// <param name="reserved">Up to 0x40 reserved bytes; fewer are zero-extended.</param>
-    /// <exception cref="ArgumentException">More words or reserved bytes are supplied than the record holds.</exception>
+    /// <summary>Makes the rights from their values. Missing values are zeros.</summary>
+    /// <param name="paid">The authority ID.</param>
+    /// <param name="capabilities">Up to four values for the capabilities.</param>
+    /// <param name="attributes">Up to four values for the attributes.</param>
+    /// <param name="reserved">Up to 64 bytes for the last part.</param>
+    /// <exception cref="ArgumentException">There are too many values.</exception>
     public static ProsperoSelfAuthInfo Create(
         ulong paid,
         ReadOnlySpan<ulong> capabilities = default,
@@ -180,11 +167,11 @@ public sealed class ProsperoSelfAuthInfo
         ReadOnlySpan<byte> reserved = default)
     {
         if (capabilities.Length > CapabilityWordCount)
-            throw new ArgumentException($"At most {CapabilityWordCount} capability words are allowed.", nameof(capabilities));
+            throw new ArgumentException($"There can be at most {CapabilityWordCount} capabilities.", nameof(capabilities));
         if (attributes.Length > AttributeWordCount)
-            throw new ArgumentException($"At most {AttributeWordCount} attribute words are allowed.", nameof(attributes));
+            throw new ArgumentException($"There can be at most {AttributeWordCount} attributes.", nameof(attributes));
         if (reserved.Length > ReservedSize)
-            throw new ArgumentException($"At most 0x{ReservedSize:X} reserved bytes are allowed.", nameof(reserved));
+            throw new ArgumentException($"There can be at most {ReservedSize} bytes at the end.", nameof(reserved));
 
         var caps = new ulong[CapabilityWordCount];
         capabilities.CopyTo(caps);
@@ -196,7 +183,7 @@ public sealed class ProsperoSelfAuthInfo
         return new ProsperoSelfAuthInfo(paid, caps, attrs, rsv);
     }
 
-    /// <summary>Serializes the record to a fresh 0x88-byte buffer.</summary>
+    /// <summary>The rights as they are in a file.</summary>
     public byte[] ToBytes()
     {
         var buffer = new byte[Size];
@@ -212,14 +199,14 @@ public sealed class ProsperoSelfAuthInfo
         return buffer;
     }
 
-    /// <summary>Writes the record to the current position of a stream.</summary>
+    /// <summary>Writes the rights to the current place of a stream.</summary>
     public void Write(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
         stream.Write(ToBytes(), 0, Size);
     }
 
-    /// <summary>Writes the record to a <c>*.auth_info</c> file.</summary>
+    /// <summary>Writes a <c>*.auth_info</c> file.</summary>
     public void WriteFile(string path)
     {
         ArgumentNullException.ThrowIfNull(path);

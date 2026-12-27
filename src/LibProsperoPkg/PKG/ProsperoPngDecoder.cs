@@ -1,10 +1,8 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PNG image decoder used by the sce_sys DDS (BC7) re-encoder to obtain a tightly-packed,
-// top-down RGBA8 surface from icon0.png / pic0.png / pic1.png / pic2.png. Supports the full set
-// of PNG colour types (greyscale, truecolour, indexed, greyscale+alpha, truecolour+alpha), bit
-// depths 1/2/4/8/16, all five scanline filters, transparency (tRNS) and Adam7 interlacing.
+// Reads PNG pictures for the DDS versions of icon0.png, pic0.png, pic1.png and pic2.png. All color types, bit
+// depths and filters work, also transparency and interlaced pictures.
 
 using System;
 using System.Buffers.Binary;
@@ -49,7 +47,7 @@ public static class ProsperoPngDecoder
         if (png is null || png.Length == 0)
             throw new ArgumentException("Empty image.", nameof(png));
         if (png.Length < 8 || !png.AsSpan(0, 8).SequenceEqual(Signature))
-            throw new InvalidDataException("Not a PNG stream (bad signature).");
+            throw new InvalidDataException("This is not a PNG picture.");
 
         int width = 0, height = 0;
         int bitDepth = 0, colorType = -1, interlace = 0;
@@ -66,22 +64,22 @@ public static class ProsperoPngDecoder
             string type = System.Text.Encoding.ASCII.GetString(png, pos + 4, 4);
             int dataStart = pos + 8;
             if (length > int.MaxValue || dataStart + (long)length + 4 > png.Length)
-                throw new InvalidDataException($"Truncated PNG chunk '{type}'.");
+                throw new InvalidDataException("The PNG picture is not complete.");
 
             int len = (int)length;
             switch (type)
             {
                 case "IHDR":
                     if (len < 13)
-                        throw new InvalidDataException("Malformed IHDR.");
+                        throw new InvalidDataException("The header of the PNG picture is damaged.");
                     width = (int)BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(dataStart, 4));
                     height = (int)BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(dataStart + 4, 4));
                     bitDepth = png[dataStart + 8];
                     colorType = png[dataStart + 9];
                     if (png[dataStart + 10] != 0)
-                        throw new InvalidDataException("Unsupported PNG compression method.");
+                        throw new InvalidDataException("The PNG picture has an unknown compression.");
                     if (png[dataStart + 11] != 0)
-                        throw new InvalidDataException("Unsupported PNG filter method.");
+                        throw new InvalidDataException("The PNG picture has an unknown filter.");
                     interlace = png[dataStart + 12];
                     sawIhdr = true;
                     break;
@@ -115,11 +113,11 @@ public static class ProsperoPngDecoder
         }
 
         if (!sawIhdr)
-            throw new InvalidDataException("PNG has no IHDR chunk.");
+            throw new InvalidDataException("The PNG picture has no header.");
         if (width <= 0 || height <= 0)
-            throw new InvalidDataException("PNG has no pixels.");
+            throw new InvalidDataException("The PNG picture has no pixels.");
         if (colorType == 3 && palette is null)
-            throw new InvalidDataException("Indexed PNG has no PLTE chunk.");
+            throw new InvalidDataException("The PNG picture has no palette.");
         ValidateColorBitDepth(colorType, bitDepth);
 
         byte[] raw = Inflate(idat.GetBuffer(), (int)idat.Length);
@@ -139,7 +137,7 @@ public static class ProsperoPngDecoder
 
         byte[] rgba = new byte[(long)width * height * 4 is var n && n <= int.MaxValue
             ? (int)n
-            : throw new InvalidDataException("Image is too large to decode.")];
+            : throw new InvalidDataException("The PNG picture is too large.")];
 
         if (interlace == 0)
         {
@@ -162,7 +160,7 @@ public static class ProsperoPngDecoder
         }
         else
         {
-            throw new InvalidDataException("Unsupported PNG interlace method.");
+            throw new InvalidDataException("The PNG picture has an unknown order of its lines.");
         }
 
         return new Image { Width = width, Height = height, Rgba = rgba };
@@ -202,7 +200,7 @@ public static class ProsperoPngDecoder
         for (int y = 0; y < passHeight; y++)
         {
             if (offset + 1 + rowBytes > raw.Length)
-                throw new InvalidDataException("PNG pixel data is shorter than the header describes.");
+                throw new InvalidDataException("The PNG picture is not complete.");
 
             byte filter = raw[offset++];
             Buffer.BlockCopy(raw, offset, current, 0, rowBytes);
@@ -249,7 +247,7 @@ public static class ProsperoPngDecoder
                 }
                 break;
             default:
-                throw new InvalidDataException($"Unsupported PNG scanline filter {filter}.");
+                throw new InvalidDataException($"The PNG picture has the unknown filter {filter}.");
         }
     }
 
@@ -352,7 +350,7 @@ public static class ProsperoPngDecoder
                     break;
                 }
             default:
-                throw new InvalidDataException($"Unsupported PNG colour type {ctx.ColorType}.");
+                throw new InvalidDataException($"The PNG picture has the unknown color type {ctx.ColorType}.");
         }
     }
 
@@ -415,7 +413,7 @@ public static class ProsperoPngDecoder
     private static byte[] Inflate(byte[] zlib, int length)
     {
         if (length < 2)
-            throw new InvalidDataException("PNG has no image data.");
+            throw new InvalidDataException("The PNG picture has no data.");
 
         using var input = new MemoryStream(zlib, 0, length, writable: false);
         using var deflate = new ZLibStream(input, CompressionMode.Decompress);
@@ -431,7 +429,7 @@ public static class ProsperoPngDecoder
         3 => 1,
         4 => 2,
         6 => 4,
-        _ => throw new InvalidDataException($"Unsupported PNG colour type {colorType}."),
+        _ => throw new InvalidDataException($"The PNG picture has the unknown color type {colorType}."),
     };
 
     private static void ValidateColorBitDepth(int colorType, int bitDepth)
@@ -444,6 +442,6 @@ public static class ProsperoPngDecoder
             _ => false,
         };
         if (!ok)
-            throw new InvalidDataException($"Unsupported PNG colour type {colorType} / bit depth {bitDepth} combination.");
+            throw new InvalidDataException($"The PNG picture has {bitDepth} bits, which is not possible for the color type {colorType}.");
     }
 }

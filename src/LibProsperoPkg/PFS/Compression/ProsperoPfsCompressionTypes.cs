@@ -1,110 +1,92 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Types for the PS5 PFS *compression file format*.
-//
-// These match the compression file format's numeric values. They intentionally do NOT describe the PFS
-// *filesystem* superblock version, which is a distinct, unrelated version number.
+// The numbers in the headers of compressed data. The version of a PFSC container has nothing to do with the version
+// of the file system PFS.
 #nullable enable
 namespace LibProsperoPkg.PFS.Compression;
 
-/// <summary>
-/// Compression algorithm recorded in the PFS compressed-file header.
-/// Only <see cref="Kraken"/> is supported for compressed-file creation.
-/// </summary>
+/// <summary>The algorithm in the header of a container.</summary>
 public enum ProsperoCompressionAlgorithm
 {
-    /// <summary>Fast Zlib. <b>Not</b> supported for PFS compressed-file creation.</summary>
+    /// <summary>Zlib with its fastest level. PS5 containers don't use it.</summary>
     QuickZ = 0,
 
-    /// <summary>High-quality Zlib. <b>Not</b> supported for PFS compressed-file creation.</summary>
+    /// <summary>Zlib. PS5 containers don't use it.</summary>
     Zlib = 1,
 
-    /// <summary>Kraken. The only supported algorithm for PFS compressed-file creation.</summary>
+    /// <summary>Kraken, the algorithm of all PS5 containers.</summary>
     Kraken = 2,
 }
 
-/// <summary>
-/// PFS compression file-format version recorded in the container header.
-/// </summary>
-/// <remarks>
-/// This is the version of the <i>compression container</i>, not the PFS filesystem superblock
-/// version. Only <see cref="Version2"/> and <see cref="Version3"/> are valid for PS5.
-/// </remarks>
+/// <summary>The version in the header of a container. The library reads and writes version 2 and 3.</summary>
 public enum ProsperoPfsCompressionFormat
 {
-    /// <summary>PFSv0. Deprecated.</summary>
+    /// <summary>Not used by the PS5.</summary>
     Version0 = 0,
 
-    /// <summary>PFSv1. Deprecated.</summary>
+    /// <summary>Not used by the PS5.</summary>
     Version1 = 1,
 
-    /// <summary>PFSv2. A PS5 compression file format.</summary>
+    /// <summary>Pieces of 128 KiB with a table of their places.</summary>
     Version2 = 2,
 
-    /// <summary>
-    /// PFSv3. The <b>default</b> PS5 compression file format. Supports region hints and
-    /// pre-compression shuffles for a greater compression ratio and includes metadata for
-    /// efficient conversion to package format (i.e. <c>naps_pkg_layout.dat</c>).
-    /// </summary>
+    /// <summary>Blocks of up to 256 KiB with digests. This is the standard.</summary>
     Version3 = 3,
 }
 
 /// <summary>
-/// Pre-compression shuffle pattern recorded in the container metadata.
-/// A shuffle groups bytes at given positions within fixed 8-byte or 16-byte vectors together
-/// (a structure-of-arrays de-interleave) so that similar bytes become adjacent and compress better.
+/// An order for the bytes of a block, in which similar bytes are next to each other. The names have the sizes of
+/// the fields in a vector of 8 or 16 bytes. See <see cref="ProsperoPfsShuffle"/>.
 /// </summary>
 public enum ProsperoPfsShufflePattern
 {
-    /// <summary>An invalid shuffle pattern.</summary>
+    /// <summary>Not a pattern.</summary>
     Invalid = -1,
 
-    /// <summary>No shuffle is applied.</summary>
+    /// <summary>The bytes keep their order.</summary>
     None = 0,
 
-    /// <summary>Tap 2x 4 bytes with an 8 byte stride.</summary>
+    /// <summary>Vectors of 8 bytes with the fields 4 and 4.</summary>
     Shuffle44 = 1,
 
-    /// <summary>Tap 2x 2 bytes then 4 bytes with an 8 byte stride.</summary>
+    /// <summary>Vectors of 8 bytes with the fields 2, 2 and 4.</summary>
     Shuffle224 = 2,
 
-    /// <summary>Tap 2x 1 bytes then 6 bytes with an 8 byte stride.</summary>
+    /// <summary>Vectors of 8 bytes with the fields 1, 1 and 6.</summary>
     Shuffle116 = 3,
 
-    /// <summary>Tap 8x 1 bytes with an 8 byte stride.</summary>
+    /// <summary>Vectors of 8 bytes with eight fields of 1 byte.</summary>
     Shuffle11111111 = 4,
 
-    /// <summary>Tap 8 bytes, 2x 2 bytes then 4 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with the fields 8, 2, 2 and 4.</summary>
     Shuffle8224 = 5,
 
-    /// <summary>Tap 2x 1 bytes, 6 bytes, 2x 2 bytes then 4 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with the fields 1, 1, 6, 2, 2 and 4.</summary>
     Shuffle116224 = 6,
 
-    /// <summary>Tap 2x 1 bytes, 6 bytes, 2x 1 bytes then 6 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with the fields 1, 1, 6, 1, 1 and 6.</summary>
     Shuffle116116 = 7,
 
-    /// <summary>Tap 4x 4 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with four fields of 4 bytes.</summary>
     Shuffle4444 = 8,
 
-    /// <summary>Tap 2x 8 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with the fields 8 and 8.</summary>
     Shuffle88 = 9,
 
-    /// <summary>Tap 8 bytes then 2x 4 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with the fields 8, 4 and 4.</summary>
     Shuffle844 = 10,
 
-    /// <summary>Tap 2 bytes then 6 bytes with an 8 byte stride.</summary>
+    /// <summary>Vectors of 8 bytes with the fields 2 and 6.</summary>
     Shuffle26 = 11,
 
-    /// <summary>Tap 2 bytes, 6 bytes, 2 bytes then 6 bytes with a 16 byte stride.</summary>
+    /// <summary>Vectors of 16 bytes with the fields 2, 6, 2 and 6.</summary>
     Shuffle2626 = 12,
 }
 
-/// <summary>
-/// Constants for PFS Kraken compression.
-/// </summary>
+/// <summary>Values of the Kraken compression.</summary>
 public static class ProsperoPfsCompressionConstants
 {
-    /// <summary>Number of sliding-window bits used for Kraken (the only valid value).</summary>
+    /// <summary>Matches reach back at most 2^18 bytes, which is the size of a block.</summary>
     public const uint KrakenWindowBits = 18;
 }

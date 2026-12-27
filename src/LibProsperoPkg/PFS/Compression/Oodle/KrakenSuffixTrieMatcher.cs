@@ -1,404 +1,302 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// ---------------------------------------------------------------------------------------------------
-// Match finder for the Kraken (newLZ) level-7 parse: a compacted suffix trie with suffix links, built
-// incrementally over one whole block, producing four (length, offset) pairs per position.
+// Finds earlier places in a block that have the same bytes as a position.
 //
-// The trie is built once per block and the whole per-position table is filled in a single left-to-right
-// pass. Work per position is amortised constant: the descent resumes at the previous position's suffix
-// link, the byte comparison starts at the previous match length minus one, and the output walk visits at
-// most sixteen ancestors. That is what keeps a 256 KiB block linear instead of quadratic.
+// The matcher adds the bytes from each position to the end of the block to a tree. A node of the tree
+// stands for some bytes that occur at several positions, and its children start with different bytes behind
+// them. So the way down the tree gives the longest match, and the nodes on the way give shorter matches at
+// smaller distances.
 //
-// Table layout: PairsPerPosition (4) pairs of two int32 per position, i.e. eight ints per position.
-// Pair 0 is the longest match the trie represents at that position; each later pair is strictly shorter
-// at a strictly smaller offset. A list shorter than four pairs ends with a length-0 entry. A position
-// with no match writes a single 0. Lengths are NOT clipped to any tail reserve — the consumer applies
-// its own match-end limit, so the ranking here is by the untruncated length.
-// ---------------------------------------------------------------------------------------------------
+// The way of the next position has the same bytes without the first one. Each node remembers the node with
+// these bytes, so the search goes on there and does not start at the top again.
 #nullable enable
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace LibProsperoPkg.PFS.Compression.Oodle;
 
-/// <summary>
-/// Compacted suffix trie over one block, filling a four-pair match table for every position.
-/// One instance covers one block; matches never reach outside it.
-/// </summary>
-internal sealed class KrakenSuffixTrieMatcher
+/// <summary>Finds the matches of all positions of a block.</summary>
+internal sealed class KrakenSuffixTrieMatcher : IDisposable
 {
-    /// <summary>Pairs reported per position.</summary>
+    /// <summary>Largest number of matches for a position.</summary>
     public const int PairsPerPosition = 4;
 
-    /// <summary>Ints per position in the match table: one length and one offset per pair.</summary>
+    /// <summary>Numbers in the table for each position: a length and a distance for each match.</summary>
     public const int IntsPerPosition = PairsPerPosition * 2;
 
-    // Two leading bytes index the hash table directly, so it is collision-free for any block this
-    // format can hold (a block is at most 256 KiB, far below the 8 MiB three-byte threshold).
+    /// <summary>The first bytes select a tree, so a match has at least this length.</summary>
     private const int FirstBytes = 2;
-    private const int HashBits = 16;
-    private const int HashMask = (1 << HashBits) - 1;
 
-    // The output walk refreshes at most this many ancestors, which is the one place the reported offset
-    // can be older than the nearest occurrence.
-    private const int AncestorWalkLimit = 16;
+    /// <summary>The last bytes of a block have no matches.</summary>
+    private const int BytesAtEnd = 4;
 
-    // Ancestor pairs are never reported below this length.
-    private const int MinAncestorLength = 3;
+    /// <summary>The shorter matches of a position have at least this length.</summary>
+    private const int ShortestPart = 3;
+
+    /// <summary>
+    /// This many nodes on the way up learn the new position. The matches of the other ones stay farther
+    /// away than needed, which saves a lot of time.
+    /// </summary>
+    private const int NodesToUpdate = 16;
+
+    /// <summary>
+    /// Some bytes that occur at several positions. A link to a node is its number. A negative link is the
+    /// complement of a position whose bytes occur only once.
+    /// </summary>
+    private struct Node
+    {
+        /// <summary>The last known position of the bytes.</summary>
+        public int Position;
+
+        /// <summary>Number of bytes.</summary>
+        public int Length;
+
+        /// <summary>The node above this one, or 0.</summary>
+        public int Parent;
+
+        /// <summary>The node with the same bytes without the first one, or 0 when it is not known yet.</summary>
+        public int Shorter;
+
+        /// <summary>Place of the children in the lists.</summary>
+        public int Children;
+
+        public int ChildCount, ChildRoom;
+    }
 
     private readonly byte[] _data;
-    private readonly int _sizePlus1;
-    private readonly int[] _hash;
+    private readonly int[] _trees;
+    private readonly Node[] _nodes;
+    private int _nodeCount = 1;
 
-    // Node fields, struct of arrays. Index 0 means "none"; a negative index is a leaf whose position is
-    // the negated value.
-    private readonly int[] _nodePos;
-    private readonly int[] _nodeParent;
-    private readonly int[] _nodeFollow;
-    private readonly int[] _nodeDepth;
+    // The first byte of each child and the link to it.
+    private byte[] _childBytes;
+    private int[] _childLinks;
+    private int _childCount;
 
-    // Children live in one growable slot pool. Lookup is by exact byte and a node never holds the same
-    // byte twice, so the container shape cannot change which child is returned.
-    private readonly int[] _childStart;
-    private readonly int[] _childCount;
-    private readonly int[] _childCapacity;
-    private byte[] _childChar;
-    private int[] _childNode;
-    private int _childUsed;
+    // What the last position leaves for the next one: the node to go on with, the length of its match, and
+    // the node that still needs its link to a shorter one.
+    private int _next, _lastLength, _unlinked;
 
-    private int _pos = 1;          // 1-based; the byte at position p is _data[p - 1]
-    private int _nextNode = 1;
-    private int _lastMl;
-    private int _cur;
-    private int _nodeToUpdateFollow;
-    private int _maxmlOffs;
-
-    /// <summary>Creates a matcher over <paramref name="data"/>, which must be one whole block.</summary>
+    /// <param name="data">The block.</param>
     public KrakenSuffixTrieMatcher(byte[] data)
     {
-        ArgumentNullException.ThrowIfNull(data);
         _data = data;
-        _sizePlus1 = data.Length + 1;
-        _hash = new int[1 << HashBits];
+        _trees = ArrayPool<int>.Shared.Rent(1 << 16);
+        _nodes = ArrayPool<Node>.Shared.Rent(data.Length);
+        _childBytes = ArrayPool<byte>.Shared.Rent(2 * data.Length);
+        _childLinks = ArrayPool<int>.Shared.Rent(2 * data.Length);
+        Array.Clear(_trees);
+        _nodes[0] = default;
+    }
 
-        int nodeCapacity = data.Length + 2;
-        _nodePos = new int[nodeCapacity];
-        _nodeParent = new int[nodeCapacity];
-        _nodeFollow = new int[nodeCapacity];
-        _nodeDepth = new int[nodeCapacity];
-        _childStart = new int[nodeCapacity];
-        _childCount = new int[nodeCapacity];
-        _childCapacity = new int[nodeCapacity];
-
-        int slotCapacity = data.Length < 64 ? 256 : data.Length * 2;
-        _childChar = new byte[slotCapacity];
-        _childNode = new int[slotCapacity];
+    public void Dispose()
+    {
+        ArrayPool<int>.Shared.Return(_trees);
+        ArrayPool<Node>.Shared.Return(_nodes);
+        ArrayPool<byte>.Shared.Return(_childBytes);
+        ArrayPool<int>.Shared.Return(_childLinks);
     }
 
     /// <summary>
-    /// Fills <paramref name="matches"/> for every position of the block. The array must hold
-    /// <c>data.Length * IntsPerPosition</c> ints.
+    /// Finds the matches of all positions. The first match of a position is the longest one. Each of the
+    /// others is shorter and has a smaller distance. A length of 0 ends the list when there are fewer than
+    /// four. The matches can go up to the end of the block.
     /// </summary>
-    public void Run(int[] matches)
+    /// <param name="matches">Gets <see cref="IntsPerPosition"/> numbers for each position.</param>
+    public void Run(Span<int> matches)
     {
-        ArgumentNullException.ThrowIfNull(matches);
-        int count = _data.Length;
-        int startPos = _pos;
-        int processEnd = Math.Min(_pos + count, _sizePlus1 - 4);
-        int posEnd = Math.Min(_pos + count, _sizePlus1);
-
-        while (_pos < processEnd)
+        int end = Math.Max(0, _data.Length - BytesAtEnd), position = 0, distance = 0;
+        for (; position < end; position++)
         {
-            if (_maxmlOffs != 0)
-            {
-                FillTerminated(matches, startPos, processEnd);
+            Span<int> pairs = matches.Slice(position * IntsPerPosition, IntsPerPosition);
+            int length = Add(position, out int earlier, out int parent);
+            distance = position - earlier;
+            if (length == _data.Length - position)
                 break;
-            }
+            pairs[0] = length;
+            pairs[1] = distance;
+            if (length > 0)
+                AddShorterMatches(pairs, position, parent);
+        }
 
-            int pos = _pos;
-            int maxml = _sizePlus1 - pos;
-            int guaranteedMl = _lastMl > 1 ? _lastMl - 1 : 0;
-            int parent = 0;
-            int deepestNoFollow = 0;
-            int deepestWithFollow = 0;
-            int followLimit = _nodeToUpdateFollow == 0
-                ? int.MaxValue
-                : (_nodeFollow[_nodeToUpdateFollow] == 0 ? 0 : _nodeDepth[_nodeFollow[_nodeToUpdateFollow]]);
+        // When a match goes up to the end of the block, all positions behind it have the same one.
+        for (; position < _data.Length; position++)
+        {
+            Span<int> pairs = matches.Slice(position * IntsPerPosition, IntsPerPosition);
+            pairs[0] = position < end ? _data.Length - position : 0;
+            pairs[1] = distance;
+            pairs[2] = 0;
+        }
+    }
 
-            int cur;
-            int curml;
-            int matchPos;   // 1-based position of the string the match was found against
-
-            if (_cur < 1)
+    /// <summary>Adds the matches of the nodes above, and tells these nodes the new position.</summary>
+    private void AddShorterMatches(Span<int> pairs, int position, int node)
+    {
+        int count = 2;
+        for (int left = NodesToUpdate; node != 0; left--)
+        {
+            ref Node current = ref _nodes[node];
+            int distance = position - current.Position;
+            if (count < IntsPerPosition && distance < pairs[count - 1])
             {
-                int h = (_data[pos - 1] | (_data[pos] << 8)) & HashMask;
-                cur = _hash[h];
-                if (cur == 0)
-                {
-                    // First time these two bytes occur: record the position and report nothing.
-                    _hash[h] = -pos;
-                    _lastMl = 0;
-                    _cur = 0;
-                    matches[(pos - startPos) * IntsPerPosition] = 0;
-                    _pos = pos + 1;
-                    continue;
-                }
-
-                curml = FirstBytes;
-                if (cur < 0)
-                {
-                    _hash[h] = _nextNode;
-                    goto SplitAgainstLeaf;
-                }
-
-                int rootDepth = _nodeDepth[cur];
-                if (curml < guaranteedMl) curml = guaranteedMl;
-                if (rootDepth <= curml)
-                {
-                    curml = rootDepth;
-                    goto DescendStep;
-                }
-                int rootOther = _nodePos[cur];
-                while (curml < rootDepth)
-                {
-                    if (curml == maxml) goto MaxmlReached;
-                    if (_data[pos - 1 + curml] != _data[rootOther - 1 + curml])
-                    {
-                        _hash[h] = _nextNode;
-                        goto SplitAgainstNode;
-                    }
-                    curml++;
-                }
-                goto DescendStep;
+                if (current.Length < ShortestPart)
+                    break;
+                pairs[count] = current.Length;
+                pairs[count + 1] = distance;
+                count += 2;
             }
+            if (left == 0)
+                break;
+            current.Position = position;
+            node = current.Parent;
+        }
+        if (count < IntsPerPosition)
+            pairs[count] = 0;
+    }
 
-            cur = _cur;
-            curml = _nodeDepth[cur];
-
-        DescendStep:
-            while (true)
+    /// <summary>Adds the bytes from a position to the end of the block to the tree.</summary>
+    /// <param name="position">The position.</param>
+    /// <param name="earlier">Position of the longest match.</param>
+    /// <param name="parent">The node above the new entry.</param>
+    /// <returns>Length of the longest match, 0 when there is none.</returns>
+    private int Add(int position, out int earlier, out int parent)
+    {
+        int rest = _data.Length - position, node = _next, length = _nodes[node].Length;
+        parent = 0;
+        ref int link = ref _trees[_data[position] | _data[position + 1] << 8];
+        if (node == 0)
+        {
+            length = FirstBytes;
+            if (link == 0)
             {
-                if (followLimit < curml)
-                {
-                    if (curml < _nodeDepth[_nodeToUpdateFollow])
-                    {
-                        followLimit = curml;
-                        _nodeFollow[_nodeToUpdateFollow] = cur;
-                    }
-                    else
-                    {
-                        followLimit = int.MaxValue;
-                    }
-                }
-                if (curml >= maxml) goto MaxmlReached;
+                link = ~position;
+                earlier = position;
+                _lastLength = 0;
+                return 0;
+            }
+        }
 
-                byte c = _data[pos - 1 + curml];
-                if (_nodeFollow[cur] == 0) deepestNoFollow = cur; else deepestWithFollow = cur;
+        int linked = 0, unlinked = 0, shorter = _unlinked == 0 ? int.MaxValue : _nodes[_nodes[_unlinked].Shorter].Length;
+        while (true)
+        {
+            if (node != 0)
+            {
+                LinkShorter(node, length, ref shorter);
+                earlier = _nodes[node].Position;
+                if (length == rest)
+                    return length;
+                if (_nodes[node].Shorter != 0)
+                    linked = node;
+                else
+                    unlinked = node;
 
-                int slot = FindChildSlot(cur, c);
-                if (slot < 0)
-                {
-                    AddChild(cur, c, -pos);
-                    // A new leaf hung off an existing node: that node is the match.
-                    _nodeToUpdateFollow = deepestNoFollow > 0 ? deepestNoFollow : deepestWithFollow;
-                    matchPos = _nodePos[cur];
-                    parent = cur;
-                    goto Emit;
-                }
-
-                int child = _childNode[slot];
+                parent = node;
+                int child = FindChild(node, _data[position + length]);
                 if (child < 0)
                 {
-                    _childNode[slot] = _nextNode;
-                    parent = cur;
-                    curml++;
-                    cur = child;
-                    goto SplitAgainstLeaf;
+                    AddChild(node, _data[position + length], ~position);
+                    _unlinked = unlinked != 0 ? unlinked : linked;
+                    break;
                 }
-
-                curml++;
-                int childDepth = _nodeDepth[child];
-                if (curml < guaranteedMl) curml = guaranteedMl;
-                if (curml < childDepth)
-                {
-                    int other = _nodePos[child];
-                    for (; curml < childDepth; curml++)
-                    {
-                        if (curml == maxml) { cur = child; goto MaxmlReached; }
-                        if (_data[pos - 1 + curml] != _data[other - 1 + curml])
-                        {
-                            _childNode[slot] = _nextNode;
-                            parent = cur;
-                            cur = child;
-                            goto SplitAgainstNode;
-                        }
-                    }
-                }
-                else
-                {
-                    curml = childDepth;
-                }
-                cur = child;
+                link = ref _childLinks[child];
+                length++;
             }
 
-        SplitAgainstLeaf:
+            // Go on to the end of the child. The match of the position before was one byte longer, so these
+            // bytes are equal without a look at them.
+            int end = link < 0 ? int.MaxValue : _nodes[link].Length;
+            earlier = link < 0 ? ~link : _nodes[link].Position;
+            length = Math.Min(Math.Max(length, _lastLength - 1), end);
+            length += CountEqual(position + length, earlier + length, Math.Min(end, rest) - length);
+            if (length < end)
             {
-                int other = -cur;
-                if (curml < guaranteedMl) curml = guaranteedMl;
-                while (true)
-                {
-                    if (curml == maxml) goto MaxmlReached;
-                    if (_data[pos - 1 + curml] != _data[other - 1 + curml]) break;
-                    curml++;
-                }
-                matchPos = MakeNode(pos, curml, parent, cur, other, ref followLimit);
-                goto Emit;
-            }
+                if (length == rest)
+                    return length;
 
-        SplitAgainstNode:
-            {
-                int other = _nodePos[cur];
-                _nodeParent[cur] = _nextNode;
-                matchPos = MakeNode(pos, curml, parent, cur, other, ref followLimit);
-                goto Emit;
-            }
-
-        MaxmlReached:
-            {
-                int otherPos = cur < 0 ? -cur : _nodePos[cur];
-                _maxmlOffs = pos - otherPos;
-                _lastMl = maxml;
-                FillTerminated(matches, startPos, processEnd);
-                _pos = processEnd;
+                // The bytes differ here, so a new node takes the place of the child.
+                int old = link, added = _nodeCount++;
+                link = added;
+                if (old > 0)
+                    _nodes[old].Parent = added;
+                _nodes[added] = new Node { Position = position, Length = length, Parent = parent };
+                AddChild(added, _data[position + length], ~position);
+                AddChild(added, _data[earlier + length], old);
+                LinkShorter(added, length, ref shorter);
+                _unlinked = added;
                 break;
             }
-
-        Emit:
-            {
-                _cur = deepestWithFollow == 0 ? 0 : _nodeFollow[deepestWithFollow];
-                _lastMl = curml;
-
-                int outIndex = (pos - startPos) * IntsPerPosition;
-                matches[outIndex] = curml;
-                matches[outIndex + 1] = pos - matchPos;
-                int numPairs = 1;
-                int walked = 0;
-                int p = parent;
-                while (p != 0)
-                {
-                    if (numPairs < PairsPerPosition)
-                    {
-                        int newOffset = pos - _nodePos[p];
-                        if (newOffset < matches[outIndex + (numPairs - 1) * 2 + 1])
-                        {
-                            int length = _nodeDepth[p];
-                            if (length < MinAncestorLength) break;
-                            matches[outIndex + numPairs * 2] = length;
-                            matches[outIndex + numPairs * 2 + 1] = newOffset;
-                            numPairs++;
-                        }
-                    }
-                    if (++walked > AncestorWalkLimit) break;
-                    _nodePos[p] = pos;
-                    p = _nodeParent[p];
-                }
-                if (numPairs < PairsPerPosition)
-                    matches[outIndex + numPairs * 2] = 0;
-                _pos = pos + 1;
-            }
+            node = link;
         }
 
-        // Positions past the trie loop carry no match.
-        for (int p = _pos; p < posEnd; p++)
-            matches[(p - startPos) * IntsPerPosition] = 0;
-        _pos = posEnd;
+        _next = _nodes[linked].Shorter;
+        _lastLength = length;
+        return length;
     }
 
-    // Once the current suffix matches an earlier occurrence to the end of the block the trie stops
-    // being updated and every remaining position reports one pair at the same offset.
-    private void FillTerminated(int[] matches, int startPos, int processEnd)
+    /// <summary>
+    /// Gives the last node without a good link to a shorter one a new link, when the node on the way fits.
+    /// </summary>
+    /// <param name="node">A node on the way down.</param>
+    /// <param name="length">Number of its bytes.</param>
+    /// <param name="shorter">Number of bytes of the node that the link leads to so far.</param>
+    private void LinkShorter(int node, int length, ref int shorter)
     {
-        for (int p = _pos; p < processEnd; p++)
-        {
-            int outIndex = (p - startPos) * IntsPerPosition;
-            matches[outIndex] = _sizePlus1 - p;
-            matches[outIndex + 1] = _maxmlOffs;
-            matches[outIndex + 2] = 0;
-        }
-        _pos = processEnd;
-    }
-
-    // Creates the branching node that separates the current suffix from the string it diverged from,
-    // and returns that string's position.
-    private int MakeNode(int pos, int curml, int parent, int cur, int otherPos, ref int followLimit)
-    {
-        int newIdx = _nextNode++;
-        _nodeDepth[newIdx] = curml;
-        _nodeFollow[newIdx] = 0;
-        _nodePos[newIdx] = pos;
-        _nodeParent[newIdx] = parent;
-        _childStart[newIdx] = 0;
-        _childCount[newIdx] = 0;
-        _childCapacity[newIdx] = 0;
-        AddChild(newIdx, _data[pos - 1 + curml], -pos);
-        AddChild(newIdx, _data[otherPos - 1 + curml], cur);
-        if (followLimit < curml)
-        {
-            if (curml < _nodeDepth[_nodeToUpdateFollow])
-            {
-                followLimit = curml;
-                _nodeFollow[_nodeToUpdateFollow] = newIdx;
-            }
-            else
-            {
-                followLimit = int.MaxValue;
-            }
-        }
-        _nodeToUpdateFollow = newIdx;
-        return otherPos;
-    }
-
-    private int FindChildSlot(int node, byte c)
-    {
-        int start = _childStart[node];
-        int count = _childCount[node];
-        for (int i = 0; i < count; i++)
-            if (_childChar[start + i] == c)
-                return start + i;
-        return -1;
-    }
-
-    private void AddChild(int node, byte c, int value)
-    {
-        int count = _childCount[node];
-        int capacity = _childCapacity[node];
-        if (count == capacity)
-        {
-            int newCapacity = capacity == 0 ? 2 : capacity * 2;
-            EnsureSlots(_childUsed + newCapacity);
-            int newStart = _childUsed;
-            _childUsed += newCapacity;
-            if (count > 0)
-            {
-                Array.Copy(_childChar, _childStart[node], _childChar, newStart, count);
-                Array.Copy(_childNode, _childStart[node], _childNode, newStart, count);
-            }
-            _childStart[node] = newStart;
-            _childCapacity[node] = newCapacity;
-        }
-        int slot = _childStart[node] + count;
-        _childChar[slot] = c;
-        _childNode[slot] = value;
-        _childCount[node] = count + 1;
-    }
-
-    private void EnsureSlots(int needed)
-    {
-        if (needed <= _childChar.Length)
+        if (length <= shorter)
             return;
-        int size = _childChar.Length;
-        while (size < needed) size *= 2;
-        Array.Resize(ref _childChar, size);
-        Array.Resize(ref _childNode, size);
+        ref Node longer = ref _nodes[_unlinked];
+        if (length < longer.Length)
+        {
+            longer.Shorter = node;
+            shorter = length;
+        }
+        else
+        {
+            shorter = int.MaxValue;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int CountEqual(int position, int earlier, int count)
+        => count == 0 || _data[position] != _data[earlier] ? 0 : _data.AsSpan(position, count).CommonPrefixLength(_data.AsSpan(earlier, count));
+
+    /// <summary>Finds the child that starts with a byte.</summary>
+    /// <returns>Place of its link, or -1.</returns>
+    private int FindChild(int node, byte value)
+    {
+        int start = _nodes[node].Children;
+        int i = _childBytes.AsSpan(start, _nodes[node].ChildCount).IndexOf(value);
+        return i < 0 ? i : start + i;
+    }
+
+    private void AddChild(int node, byte value, int link)
+    {
+        ref Node parent = ref _nodes[node];
+        if (parent.ChildCount == parent.ChildRoom)
+        {
+            int room = Math.Max(2, 2 * parent.ChildRoom);
+            if (_childCount + room > Math.Min(_childBytes.Length, _childLinks.Length))
+            {
+                Grow(ref _childBytes);
+                Grow(ref _childLinks);
+            }
+            _childBytes.AsSpan(parent.Children, parent.ChildCount).CopyTo(_childBytes.AsSpan(_childCount));
+            _childLinks.AsSpan(parent.Children, parent.ChildCount).CopyTo(_childLinks.AsSpan(_childCount));
+            parent.Children = _childCount;
+            parent.ChildRoom = room;
+            _childCount += room;
+        }
+        int i = parent.Children + parent.ChildCount++;
+        _childBytes[i] = value;
+        _childLinks[i] = link;
+    }
+
+    private static void Grow<T>(ref T[] array)
+    {
+        T[] larger = ArrayPool<T>.Shared.Rent(2 * array.Length);
+        array.CopyTo(larger, 0);
+        ArrayPool<T>.Shared.Return(array);
+        array = larger;
     }
 }

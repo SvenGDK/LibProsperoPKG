@@ -1,32 +1,23 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Pre-compression byte shuffles for the PS5 PFSv3 compression file format.
-//
-// A shuffle is a reversible structure-of-arrays de-interleave applied to a block before Kraken
-// compression: a fixed-size vector (8 or 16 bytes) is split into fields, and every field is grouped
-// together across all vectors so that similar bytes become adjacent and compress better. The exact
-// field decompositions match the target format.
+// Reversible orders for the bytes of a block before it is packed. The data is seen as vectors of 8 or 16
+// bytes, and a vector as a few fields. The first field of all vectors comes first, then the second field of all
+// vectors, and so on. Bytes that are alike are then next to each other, for example the exponents of numbers or
+// the colors of block-compressed textures. Every 64 KiB of a block are brought into order on their own.
+
 #nullable enable
 using System;
 
 namespace LibProsperoPkg.PFS.Compression;
 
-/// <summary>
-/// Implements the 13 pre-compression shuffles of <see cref="ProsperoPfsShufflePattern"/> and their
-/// exact inverses. Both directions are deterministic and allocation-light, and round-trip for
-/// any input length.
-/// </summary>
-/// <remarks>
-/// Whole vectors (8 or 16 bytes) are shuffled; a trailing partial vector (when the input length
-/// is not a multiple of the stride) is passed through unchanged so that
-/// <see cref="Deshuffle(System.ReadOnlySpan{byte}, ProsperoPfsShufflePattern)"/> exactly reverses
-/// <see cref="Shuffle(System.ReadOnlySpan{byte}, ProsperoPfsShufflePattern)"/>.
-/// </remarks>
+/// <summary>The orders of <see cref="ProsperoPfsShufflePattern"/> and their inverses. See the file header.</summary>
+/// <remarks>Bytes at the end that are no complete vector stay where they are.</remarks>
 public static class ProsperoPfsShuffle
 {
-    // Field decompositions for each pattern. Each inner array
-    // sums to its stride (8 or 16). None has no fields (identity transform).
+    /// <summary>Parts of this size have an order of their own.</summary>
+    private const int UnitSize = 0x10000;
+
     private static readonly int[] Fields44 = [4, 4];
     private static readonly int[] Fields224 = [2, 2, 4];
     private static readonly int[] Fields116 = [1, 1, 6];
@@ -60,70 +51,39 @@ public static class ProsperoPfsShuffle
         ProsperoPfsShufflePattern.Shuffle844 => (16, Fields844),
         ProsperoPfsShufflePattern.Shuffle26 => (8, Fields26),
         ProsperoPfsShufflePattern.Shuffle2626 => (16, Fields2626),
-        _ => throw new ArgumentOutOfRangeException(nameof(pattern), pattern, "Undefined PFS shuffle pattern."),
+        _ => throw new ArgumentOutOfRangeException(nameof(pattern), pattern, "The pattern is unknown."),
     };
 
-    /// <summary>Applies the forward shuffle for <paramref name="pattern"/> to <paramref name="input"/>.</summary>
-    /// <returns>A new buffer the same length as <paramref name="input"/> with the bytes shuffled.</returns>
+    /// <summary>Brings the bytes of a block into the order of a pattern.</summary>
+    /// <returns>A new array of the same length.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="pattern"/> is not a defined pattern.</exception>
-    public static byte[] Shuffle(ReadOnlySpan<byte> input, ProsperoPfsShufflePattern pattern)
-    {
-        (int stride, int[] fields) = Describe(pattern);
-        var output = new byte[input.Length];
-        if (stride == 0)
-        {
-            input.CopyTo(output);
-            return output;
-        }
+    public static byte[] Shuffle(ReadOnlySpan<byte> input, ProsperoPfsShufflePattern pattern) => Reorder(input, pattern, isInverse: false);
 
-        int vectorCount = input.Length / stride;
-        int outPos = 0;
-        int fieldOffset = 0;
-        foreach (int size in fields)
-        {
-            for (int v = 0; v < vectorCount; v++)
-            {
-                input.Slice((v * stride) + fieldOffset, size).CopyTo(output.AsSpan(outPos, size));
-                outPos += size;
-            }
-
-            fieldOffset += size;
-        }
-
-        int remainderStart = vectorCount * stride;
-        input[remainderStart..].CopyTo(output.AsSpan(outPos));
-        return output;
-    }
-
-    /// <summary>Reverses <see cref="Shuffle"/> for <paramref name="pattern"/>.</summary>
-    /// <returns>A new buffer the same length as <paramref name="input"/> with the bytes restored.</returns>
+    /// <summary>Reverses <see cref="Shuffle"/>.</summary>
+    /// <returns>A new array of the same length.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="pattern"/> is not a defined pattern.</exception>
-    public static byte[] Deshuffle(ReadOnlySpan<byte> input, ProsperoPfsShufflePattern pattern)
+    public static byte[] Deshuffle(ReadOnlySpan<byte> input, ProsperoPfsShufflePattern pattern) => Reorder(input, pattern, isInverse: true);
+
+    private static byte[] Reorder(ReadOnlySpan<byte> input, ProsperoPfsShufflePattern pattern, bool isInverse)
     {
-        (int stride, int[] fields) = Describe(pattern);
-        var output = new byte[input.Length];
-        if (stride == 0)
+        var (stride, fields) = Describe(pattern);
+        byte[] output = input.ToArray();
+        for (int start = 0; stride > 0 && start < input.Length; start += UnitSize)
         {
-            input.CopyTo(output);
-            return output;
-        }
-
-        int vectorCount = input.Length / stride;
-        int inPos = 0;
-        int fieldOffset = 0;
-        foreach (int size in fields)
-        {
-            for (int v = 0; v < vectorCount; v++)
+            int vectors = Math.Min(UnitSize, input.Length - start) / stride, grouped = start, inside = start;
+            foreach (int size in fields)
             {
-                input.Slice(inPos, size).CopyTo(output.AsSpan((v * stride) + fieldOffset, size));
-                inPos += size;
+                for (int i = 0; i < vectors; i++, grouped += size)
+                {
+                    int single = inside + (i * stride);
+                    if (isInverse)
+                        input.Slice(grouped, size).CopyTo(output.AsSpan(single));
+                    else
+                        input.Slice(single, size).CopyTo(output.AsSpan(grouped));
+                }
+                inside += size;
             }
-
-            fieldOffset += size;
         }
-
-        int remainderStart = vectorCount * stride;
-        input[inPos..].CopyTo(output.AsSpan(remainderStart));
         return output;
     }
 }

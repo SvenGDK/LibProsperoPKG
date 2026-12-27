@@ -1,12 +1,8 @@
-name: Native library (Linux)
+name: C library (Linux)
 
-# Builds the LibProsperoPkg shared library (.so) with NativeAOT for linux-x64 and
-# linux-arm64. The AOT and shared-library settings are injected into the project at build
-# time; the committed project is never modified. Each architecture builds on its own runner,
-# so no cross-compilation toolchain is required. After the build the workflow verifies the
-# exported symbol table and packages the library, header, license text and a checksum manifest
-# as an artifact. The workflow also publishes the desktop GUI application for the same
-# architecture into a separate GUI folder within the artifact.
+# Builds the library for C (.so) for linux-x64 and linux-arm64. The settings for it and the file with the C functions are only added
+# to the project while this workflow runs. At the end it checks that all functions are there and packs the library with
+# its header, the license and checksums.
 
 on:
   workflow_dispatch:
@@ -45,12 +41,12 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install build prerequisites
+      - name: Install the compiler
         run: |
           sudo apt-get update
           sudo apt-get install -y clang zlib1g-dev
 
-      - name: Inject AOT settings and export surface
+      - name: Prepare the project
         shell: pwsh
         run: |
           $csproj = $env:PROJECT
@@ -67,10 +63,10 @@ jobs:
             exit 1
           }
 
-      - name: Publish shared library
+      - name: Build the library
         run: dotnet publish "$PROJECT" -c Release -r ${{ matrix.rid }} --nologo
 
-      - name: Stage artifacts
+      - name: Collect the files
         shell: pwsh
         run: |
           $pub = Join-Path $env:PROJECT_DIR "bin/Release/net10.0/${{ matrix.rid }}/publish"
@@ -82,13 +78,13 @@ jobs:
           }
           New-Item -ItemType Directory -Force artifacts | Out-Null
           $mine | Copy-Item -Destination artifacts
-          # A lib-prefixed alias so downstream consumers can link with -lprosperopkg.
+          # The same file with the name for the linker option -lprosperopkg.
           Copy-Item $mine[0].FullName (Join-Path 'artifacts' 'libprosperopkg.so') -Force
           Copy-Item (Join-Path $env:NATIVE_DIR 'libprosperopkg.h') artifacts
           Copy-Item $env:LICENSE_FILE artifacts
           Copy-Item $env:NOTICE_FILE artifacts
 
-      - name: Verify exported symbols
+      - name: Check the functions
         shell: bash
         run: |
           set -euo pipefail

@@ -1,382 +1,242 @@
-# API Overview
+# API overview
 
-This document summarizes the public surface of LibProsperoPkg, grouped by namespace. Every
-public type and member carries XML documentation, so IntelliSense and the generated
-documentation file give the authoritative detail; this page is the orientation map.
+The most important classes, sorted by namespace. Every public class and function has a description in the code, which your editor shows.
 
 ---
 
-## `LibProsperoPkg` — high-level builder
+## `LibProsperoPkg`
 
-### `ProsperoPackageBuilder` (static)
-
-The primary entry point.
-
-| Member | Purpose |
-|---|---|
-| `Build(ProsperoBuildOptions, Action<string>?)` | Build a package from a prepared folder. Returns `ProsperoBuildResult`. |
-| `BuildInnerPfsLayout(...)` | Lay a folder out into a plaintext inner-PFS image. Returns `ProsperoPfsLayoutResult`. |
-| `BuildInnerImage(...)` | Run the full inner-image pipeline (plaintext / encrypted / zlib-compressed / Kraken-compressed). Returns the written image path. |
-| `EncryptPfsImage(...)` | AES-XTS-encrypt a prepared plaintext inner-PFS image in place. Returns `ProsperoPfsImageResult`. |
-| `CompareContainers(...)` | Compare two packages field by field. Returns the list of differences. |
-| `ComposeContentId(publisher, titleId, label)` | Build a well-formed 36-char content id. |
-| `IsValidContentId` / `IsValidTitleId` | Validate identifiers. |
-| `VolumeTypeForMode(mode)` | Map a `ProsperoPackageMode` to the GP5 `Gp5VolumeType`. |
-| `ProsperoVolumeTypeForMode(mode)` | Map a `ProsperoPackageMode` to the container `ProsperoVolumeType`. |
-| `IsDlcMode(mode)` | Report whether a mode is additional-content. |
-| `KeysAvailable` | Reports whether the built-in signing key material is available. |
-
-### Supporting types
-
-- **`ProsperoBuildOptions`** — the build description: `Mode`, `OutputFormat`, `SourceFolder`,
-  `OutputFolder`, `ContentId`, `Passcode`, `Title`, `TitleId`, `Version`,
-  `GenerateParamJsonIfMissing`, `ApplicationType`, `ApplicationDrmType`, `ContentBadgeType`,
-  `FakeSignSelfModules`, `FselfOptions`, `LicenseFree`.
-- **`ProsperoApplicationType`** — the application type: `NotSpecified`,
-  `PaidStandaloneFullApp`, `UpgradableApp`, `DemoApp`, `FreemiumApp`. `ProsperoApplicationTypes`
-  maps it to the generated `param.json` `applicationDrmType` (`free` / `standard` / `freemium`)
-  and provides `DisplayName` and `Parse`.
-- **`ProsperoBuildResult`** — `OutputPath`, a list of non-fatal `Warnings`, `LicenseFree` (echoes
-  the option), and `DebugLicense` (the constructed `ProsperoDebugLicense` when `LicenseFree` is set,
-  otherwise null).
-- **`ProsperoPackageMode`** — `Application`, `Homebrew`, `AdditionalContentData`,
-  `AdditionalContentNoData`.
-- **`ProsperoOutputFormat`** — `MetadataContainer` (`\x7FCNT` only, not installable) or
-  `DebugImage` (`\x7FFIH`, the default, installable on a debug-mode console).
-- **`InnerImageForm`** — `Plaintext`, `Encrypted`, `Compressed` (zlib PFSC),
-  `KrakenCompressed` (PFSv3 Kraken). Selects how `BuildInnerImage` renders a laid-out inner image.
-
-The package build path always stores the inner `pfs_image.dat` as the data-first image: a raw
-concatenation of per-file payloads (raw or headerless Kraken) with the geometry described by a
-generated `naps_pkg_layout.dat`.
-
-### `ProsperoBackupConverter` (static)
-
-Repackages a decrypted application backup into a debug fPKG that mounts and launches without a rif
-or a console secret.
-
-| Member | Purpose |
-|---|---|
-| `Convert(ProsperoBackupConversionOptions, Action<string>?)` | Assemble a staging tree from the backup, substitute each signed executable with its decrypted counterpart, fake-sign, and build a debug image. Returns `ProsperoBackupConversionResult`. |
-
-- **`ProsperoBackupConversionOptions`** — `BackupFolder`, `OutputFolder`, `DecryptedSubfolder`
-  (default `decrypted`), `ContentId`, `Passcode`, `Version`, `StagingFolder`, `KeepStaging`,
-  `UseEmbeddedRightSprx`, `FselfOptions`. Content id and version fall back to the backup's
-  `param.json` when not supplied.
-- **`ProsperoBackupConversionResult`** — `OutputPath`, `DebugLicense`, `SubstitutedModules`,
-  `PlaintextModules`, `UnresolvedModules`, `Warnings`, `LaunchReadiness`, `StagingFolder`.
-  `LaunchReadiness` is a `ProsperoLaunchReadinessReport` (below) over the assembled tree.
-
-### `ProsperoHomebrewPackager` (static)
-
-Packages a compiled homebrew module into an installable debug fPKG. It assembles a clean source tree
-from the module folder (the module lands as `eboot.bin`, the `sce_sys/` tree is copied) and builds a
-finalized debug image with the license-free path enabled, so the module is fake-signed and the mount
-key derives from the content id and passcode.
-
-| Member | Purpose |
-|---|---|
-| `Package(ProsperoHomebrewPackageOptions, Action<string>?)` | Assemble the source tree and build a debug image. Returns `ProsperoHomebrewPackageResult`. |
-
-- **`ProsperoHomebrewPackageOptions`** — `HomebrewFolder`, `OutputFolder` (both required), `ModuleName`
-  (default `eboot.bin`), `ContentId`, `Passcode`, `Title`, `Version`, `StagingFolder`, `KeepStaging`,
-  `FselfOptions`. Content id and version fall back to the homebrew's `param.json` when not supplied.
-- **`ProsperoHomebrewPackageResult`** — `OutputPath`, `DebugLicense` (`RequiresRif` always false),
-  `ModulePath` (`eboot.bin`), `LaunchReadiness`, `Warnings`, `StagingFolder`.
-
-### `ProsperoLaunchReadiness` (static, `LibProsperoPkg.Content`)
-
-Inspects an assembled application root and reports whether it meets the debug-launch conditions:
-every executable module is a plaintext module the loader accepts, `eboot.bin` is present, and the
-metadata is a `param.json` rather than the older `param.sfo`. It inspects only — it never signs, mounts,
-or launches.
-
-| Member | Purpose |
-|---|---|
-| `InspectModule(string path, ReadOnlySpan<byte> data)` | Classify one module. Returns `ModuleLaunchReadiness`. |
-| `InspectAppRoot(string root)` | Scan `eboot.bin` + `*.prx` / `*.sprx`, check `param.json` / `param.sfo`, aggregate issues. Returns `ProsperoLaunchReadinessReport`. |
-
-- **`ModuleAuthorityKind`** — `NotExecutable`, `RawElf`, `FakeAuthoritySelf`, `GenuineAuthoritySelf`,
-  `UnknownAuthoritySelf`, `SignedEncrypted`.
-- **`ModuleLaunchReadiness`** — `Path`, `Kind`, `AuthorityId`, `WillRunOnDebugConsole`, `Note`.
-- **`ProsperoLaunchReadinessReport`** — `AppRoot`, `Modules`, `HasEboot`, `HasParamJson`,
-  `HasParamSfo`, `RequiresDebugConsole`, `Issues`, `IsLaunchReady`.
-
----
-
-## `LibProsperoPkg.PKG` — container, signing, finalization
-
-| Type | Purpose |
-|---|---|
-| `ProsperoPkgBuilder` | Build the outer PFS + `\x7FCNT` metadata container. |
-| `ProsperoPkgReader` | `DetectType(path/stream)` and `Read(path/stream)` for existing packages. |
-| `ProsperoCntWriter` | Low-level `\x7FCNT` container writer over the `ProsperoCnt` model (`ProsperoCntEntry`, `ProsperoCntHeader`, `ProsperoCntEntryNames`, entry-id enums). |
-| `ProsperoFihBuilder` | Wrap a `\x7FCNT` into a finalized `\x7FFIH` image. `BuildFromCnt(cntPath, fihOutputPath, ProsperoFihVariant)`. |
-| `ProsperoPkgSigner` | RSA-3072 metadata signing and EKPFS derivation. |
-| `ProsperoNapsLayout` | PS5 `naps_pkg_layout.dat` decoder and serializer for the `nwonly` streaming layout. `Parse`/`DecodeHeader` (returning a `NapsLayoutDocument` over the `Naps*` record types), `BuildLayout` (decoder and serializer are mutually consistent, including zero padding), the per-section `Encode*`/`Decode*` helpers, `SectionMap`. Record values are data-dependent on the inner-image compression run. The data-first build path generates a valid layout for its assembled inner image through `ProsperoNwonlyNapsGenerator`. |
-| `ProsperoImageDigests` | PS5 finalized-image / CNT digest algorithms (single primitive: **SHA3-256**). Computes digests for all documented formulas. `ComputeSblockDigest`/`ComputeGameDigest` (`SHA3-256(plaintext outer superblock, 0x10000)` = FIH `0x30/0x70/0xD0`), `ComputeFixedInfoDigest` (`SHA3-256(FIH block)`), `ComputeBodyDigest` (`SHA3-256(CNT body)`), `ComputeEntryDigest` + `BuildEntryDigestTable` (CNT entry `0x0001`; self-slot zeroed), `ComputePackageDigest` (`SHA3-256(CNT[0:0xFE0])` = CNT `+0xFE0` = `<package-digest>`), `ComputeCntHeaderRollupDigest` (`SHA3-256(CNT[off:off+size])` = CNT `+0x100`), `ComputeContentDigest` / `ComputeHeaderDigest` / `ComputeConcatDigest` / `ForceFihRelativeImageOffset` (the GeneralDigests block — content/header/system/playgo/target, wired via `ProsperoPkgBuilder.ComputeGeneralDigests`), `LocateSuperblock`/`ComputeSblockDigestFromImage` (scan `version 2` + magic `0x0b2a3301`), `Sha3_256`. The FIH `0xB0` nested-image-content slot is computed from the uncompressed inner PFS image during finalization. |
-| `ProsperoDdsEncoder` | Re-encode `sce_sys` icon/picture images to BC7 DDS. |
-| `ProsperoFihVariant` | Finalized-image variant for `ProsperoFihBuilder`: `Debug`, `Official`. |
-| `ProsperoNapsMeta` | Build the `naps_meta_*` install-metadata descriptors. `BuildMeta300` / `BuildMeta300FromInnerImageSize` produce the 48-byte `naps_meta_300/301/302/308` descriptor from the inner-image geometry; `BuildMeta18` builds the AES-128-XTS TLV metric blob (`naps_meta_18.dat`) over the finalized image and its content-file table. |
-| `ProsperoSystemFiles` | Validate backend-signed `sce_sys` files before packing. `Validate`, `ValidateNpbind`, `ValidateNptitle`, `ValidateLicenseDat`, `ValidateLicenseInfo`. |
-| `ProsperoSiArchive` | Build the trailing `sce_suppl` install archive: `pfsimage.xml`, the `naps_meta_*` descriptors, and the copied PlayGo files. `BuildDebugSiSegment`, `BuildPfsImageXml`, `WriteZip`, with `ProsperoSiMember` and `ProsperoPfsImageXmlOptions`. |
-| `ProsperoChunkInfoModel` | Chunk/scenario model threaded from the GP5 project into the install archive. |
-
-### Read model
-
-- **`ProsperoPkg`** — `Type` (`ProsperoPkgType`), `Header` (`ProsperoPkgHeader?`), `Entries`
-  (`IReadOnlyList<ProsperoPkgEntry>`), `Fih` (`ProsperoFihHeader?`).
-- **`ProsperoPkgHeader`** — `Magic`, `Flags`, `EntryCount`, `EntryTableOffset`, `BodyOffset`,
-  `BodySize`, `ContentId`, `DrmType`, `ContentType`.
-- **`ProsperoPkgEntry`** — `Id` (`ProsperoEntryId`), `DataOffset`, `DataSize`, `Name`, and the
-  raw header fields.
-- **`ProsperoFihHeader`** — `SignedByte` (0x00 debug / 0x80 retail), `PfsImageOffset`,
-  `PfsImageSize`, `EmbeddedCntOffset`.
-
-### Build properties
-
-- **`ProsperoPkgBuildProperties`** and **`ProsperoVolumeType`** drive the low-level builder.
-- **`ProsperoPkgLayout`** and **`ProsperoEntryId`** describe the container layout and entry ids.
-
-### Reading and extracting existing packages
-
-| Type | Purpose |
-|---|---|
-| `ProsperoPackageExtractor` (static) | Extract the application filesystem from a finalized image end to end (finalized image → outer PFS → `pfs_image.dat` PFSC → inner PFS → files). `Inspect(path)` reports type, retail flag, outer-PFS offset/size, whether the outer PFS is encrypted, and whether a supplied key is required — without a key. `ListFiles(path, key)` enumerates the inner filesystem without writing. `Extract(...)` (two overloads) writes the files and returns a `ProsperoPackageManifest`. Supporting records: `ProsperoExtractionOptions`, `ProsperoPackageExtractionInfo`, `ProsperoPackageManifest`. |
-| `ProsperoExtractionKey` (sealed) | Key material for the outer PFS. `FromPasscode(passcode)` / `FromPasscode(contentId, passcode)` derive the outer EKPFS from public inputs (SHA-256 and SHA3-256 candidates; the extractor auto-selects whichever opens the image), `FromEkpfs(bytes)` takes a supplied 32-byte image key, `None` attempts a plaintext outer PFS. `ResolveEkpfsCandidates`, `Kind` (`ProsperoExtractionKeyKind`), `ContentId`, `Passcode`, `Ekpfs`. |
-| `ProsperoPkgValidator` (static) | Check a package against the structural acceptance gate the mount path enforces. `Validate(path, expectedContentId=null)` / `Validate(ProsperoPkg, expectedContentId=null)` return a `ProsperoAcceptanceReport` of named `Pass` / `Warning` / `Fail` checks (`ProsperoAcceptanceCheck`, `ProsperoCheckStatus`) with `Accepted` and `HasWarnings` roll-ups. |
-
-A finalized retail image (signed byte `0x80`) encrypts the whole outer PFS including its
-superblock; its image key arrives through the console entitlement path and is not derivable from
-public inputs. `Inspect` reports this (`RequiresSuppliedKey = true`) and `Extract` refuses with a
-clear message rather than returning a fabricated result.
-
----
-
-## `LibProsperoPkg.PFS` — filesystem image
-
-| Type | Purpose |
-|---|---|
-| `ProsperoPfsLayout` | Build a plaintext inner-PFS image from a folder. `BuildFromFolder`, `VerifyRoundTrip`. |
-| `ProsperoPfsImage` | AES-XTS encrypt/decrypt a PFS image. `EncryptInPlace`, `VerifyRoundTrip`. |
-| `ProsperoOuterPfsImage` | AES-XTS encrypt/decrypt the PS5 nwonly **outer** finalized-image PFS (whole 0x10000 block = one XTS unit; sector = block index, or `0x800000000000 | index` for signed blocks; superblock block left plaintext). `Transform` (block-index or `ProsperoOuterBlockKind[]` overload), `EncryptInPlace`/`DecryptInPlace` (key- or content-id/passcode-driven), `MetadataBlockIndex`. Decrypt and re-encrypt round-trips. |
-| `ProsperoOuterPfsSignature` | PS5 nwonly outer-PFS signing primitives. `ComputeBlockHash` (plain SHA3-256 per-block/dinode hash), `ComputeSuperblockIcv`/`WriteSuperblockIcv` (`SHA3-256(superblock[0:0x5a0])` with the `icv` field zeroed), `BlockSector(index, signed)` (the bit-47 signed-block sector flag). |
-| `ProsperoOuterPfsBuilder` | PS5 nwonly outer-PFS **structure generator**: assembles the data-first 11-block plaintext outer image from its outer files (`pfs_image.dat`, `naps_pkg_layout.dat`) — inode table with per-block SHA3 hashes, super-root/uroot dirents, the `\x7fFLT` inode_flat_path_table (custom reduced-Keccak path hash), and the signed superblock (+`icv`). `BuildPlaintext`, `Encrypt`, `BuildEncrypted`. Types: `ProsperoOuterFile`, `ProsperoOuterPfsBuildParameters`, `ProsperoOuterPfsBuildResult`. |
-| `ProsperoPfsKeys` | PFS-image key derivation using SHA3-256. `DeriveEkpfs(contentId, passcode)`, `DeriveImageEncryptionKeys(ekpfs, seed)` → `(tweakKey, dataKey)`, overload `DeriveImageEncryptionKeys(contentId, passcode, seed)` → `(tweakKey, dataKey)`, `DeriveImageSignKey(ekpfs, seed)`. |
-| `ProsperoPfsc` | High-level PFSC block compression. `PackFile`, `Unpack`, `IsPfsc`. |
-| `ProsperoPfscEncoder` | Lower-level PFSC container encoder. `Encode` (buffer or stream), `HeaderSize`, `ShouldSkipExecutableCompression`, with `ProsperoPfscEncoderOptions` / `ProsperoPfscEncodeStats`. |
-| `ProsperoPfscReader` | Random-access reader over a PFSC container. `Read`, `ReadSector`, `SectorSize`, `DataLength`. |
-| `ProsperoPfsExtractor` (static) | Write every file of an opened (and, if encrypted, decrypted) `ProsperoPfsReader` to a directory, PFSC-decompressing per file, confined to the output directory. `Extract(reader, outputDirectory, logger=null)`, `ListEntries(reader)`; owns `ProsperoExtractedEntry` and `ProsperoExtractionException`. This is the single-image half that `ProsperoPackageExtractor` composes twice around the middle PFSC decode. |
-
-Each high-level entry carries an options/result record pair (`ProsperoPfsLayoutOptions`/`Result`,
-`ProsperoPfsImageOptions`/`Result`, `ProsperoPfscOptions`/`Result`).
-
-The namespace also exposes the low-level filesystem model that the builder and reader operate on:
-`ProsperoPfsBuilder`, `ProsperoPfsReader`, `ProsperoPfsHeader`, `ProsperoInode`, the on-disk dinode
-records (`ProsperoDinodeD32`, `ProsperoDinodeS32`, `ProsperoDinodeS64`), `ProsperoFlatPathTable`,
-`ProsperoPfsDirent`, the filesystem-tree nodes (`ProsperoFsNode`, `ProsperoFsDir`, `ProsperoFsFile`),
-`ProsperoXtsDecryptReader`, `ProsperoPfscWriter` (low-level PFSC header writer), and the supporting
-enums (`ProsperoDirentType`, `ProsperoInodeFlags`,
-`ProsperoInodeMode`, `ProsperoPfsMode`, `ProsperoOuterBlockKind`).
-
-### `LibProsperoPkg.PFS.Compression` — PS5 PFSv3 Kraken codec
-
-The PS5 compression-file (`PFSC` v3) codec used by the `nwonly` path.
-
-| Type | Purpose |
-|---|---|
-| `ProsperoCompressedPfsImage` | Public façade for the inner-image use of the codec — packs/unpacks a whole PFS image as a self-describing `PFSC` v3 container. `Pack`/`PackStored`/`PackFile`, `Unpack`/`UnpackFile`, detection helpers, `ValidateRoundTrip`; returns `ProsperoCompressedPfsImageResult` (raw/encoded sizes, block + stored counts, gain %). Used to compress the inner metadata block and by the standalone PFSC pack/unpack tool. |
-| `ProsperoCompressedPfsFileWriter` | Produce a PFSv3 `PFSC` container. `WriteCompressed(payload, level, blockSize, useHuffmanArrays=true)` (Kraken with default-on Huffman entropy arrays, per-block stored fallback) / `WriteStored(payload)`. |
-| `ProsperoCompressedPfsFile` | Parse a PFSv3 `PFSC` container. `Parse`, detection helpers, `VerifyFileDigest`, and `Decompress()` for a full decode. |
-| `ProsperoPfsDigest` | SHA3-256 helpers for the per-block hashes and the `@0x28` file digest. |
-| `ProsperoPfsCompressionConstants` | The Kraken window-bits constant for the codec. |
-| `ProsperoCompressionAlgorithm` / `ProsperoPfsCompressionFormat` | The codec (`QuickZ`, `Zlib`, `Kraken`) and container-format version (`Version0`..`Version3`) enums. `ProsperoPfsShufflePattern` names the pre-compression shuffle patterns. |
-
-The newLZ (Kraken) decoder and the Huffman entropy-array encoder are internal implementation
-details of these types and are not part of the public surface. `PfsBlock` and
-`ProsperoCompressedPfsImageResult` describe a single block and the pack result.
-
----
-
-## `LibProsperoPkg.GP5` — project model
-
-- **`Gp5Creator`** — `FromFolder(...)` / `FromFolderExplicit(...)` build a `Gp5Project` from a
-  folder.
-- **`Gp5Project`** — the GP5 document model, with both the "normal" (`rootdir`-walked) and
-  "flat" (`files`/`folders`-listed) layouts represented via `Gp5Layout`. Elements:
-  `Gp5Volume`, `Gp5Package`, `Gp5ChunkInfo`, `Gp5Chunk`, `Gp5Scenarios`, `Gp5Scenario`,
-  `Gp5RootDir`, `Gp5File`, `Gp5Dir`. `Gp5VolumeType` names the volume kind
-  (`prospero_app`, `prospero_patch`, `prospero_ac`, `prospero_ac_nodata`).
-
----
-
-## `LibProsperoPkg.Keys` — signing key access
-
-- **`ProsperoKeys`** — exposes the wired-in PS5 signing key material (`IsAvailable` and the
-  individual key accessors). Used by the signer and the package builder.
-
----
-
-## `LibProsperoPkg.PlayGo` — auxiliary file generators
-
-- **`ProsperoPlayGo`** — generates the auxiliary `sce_sys` files (`about/right.sprx`,
-  `playgo-chunk.dat`, `playgo-manifest.xml`) that the builder injects into the inner PFS so the
-  produced file set is complete.
-
----
-
-## `LibProsperoPkg.Content` — content file codecs
-
-- **`ProsperoUcp`** — reads, builds, validates, verifies, and repairs UCP archives
-  (`trophy2/*.ucp`, `uds/*.ucp`). `IsUcp`, `Read`, `Build`, `BuildFromDirectory`, `Validate`,
-  `VerifyDigest`, and `WithRepairedDigest`.
-- **`ProsperoFself`** — parses SELF containers and generates a fake-self from a 64-bit ELF.
-  `IsSelf`, `IsElf`, `Parse`, `Validate`, and `MakeFself` (with `FselfOptions` for app and firmware
-  version and an optional authority id). The read model exposes `SelfImage`, `SelfSegment`, and
-  `SelfExtInfo`. `MakeFself` normalizes the input module header by default (see
-  `FselfOptions.NormalizeHeader`), working on a private copy so the caller's buffer is untouched. The
-  high-level builder wires this in through `ProsperoBuildOptions.FakeSignSelfModules`,
-  which fake-signs raw ELF modules in the source tree before packing (producing an fPKG) and restores
-  the originals afterward.
-- **`ProsperoSelfAuthInfo`** — reads, validates, builds, and round-trips the SELF authentication-info
-  sidecar (`*.auth_info`), a fixed 0x88-byte record: program authority id (`paid`) at `0x00`, four
-  64-bit capability words at `0x08`, four 64-bit attribute words at `0x28`, and a 0x40-byte reserved
-  tail, all little-endian. `IsAuthInfo`, `Parse`, `Read`, `ReadFile`, `Create`, `ToBytes`, `Write`,
-  `WriteFile`; `Paid` / `AuthorityId`, `Capabilities`, `Attributes`, `Reserved`, and `Category`
-  (`ProsperoAuthorityCategory`, with `IsFakeAuthority` / `IsGenuineAuthority` / `IsPrivilegedSystem`).
-  Grant words are copied verbatim.
-- **`ProsperoElfHeader`** — reads and edits the 64-bit ELF header. `Read`, `ReadFile`, the typed
-  header properties, and the `IsExecutable` / `IsDynamic` / `IsModuleType` / `IsModuleReady`
-  predicates report its shape. `SetOsAbi`, `SetAbiVersion`, `SetType`, and `SetMachine` rewrite
-  single fields in place; `NormalizeForModule` retargets a module ELF (machine to x86-64, OS/ABI to
-  FreeBSD, placeholder type to executable) before `MakeFself`, returning an `ElfNormalizeResult`.
-  `ElfType`, `ElfClass`, `ElfData`, `ElfOsAbi`, and `ElfMachine` name the value spaces.
-
----
-
-## `LibProsperoPkg.License` — per-title license (`rif`)
-
-| Type | Purpose |
-|---|---|
-| `ProsperoRif` (sealed) | The per-title license record (`license/rif`): a fixed `0x400`-byte structure with a big-endian header (magic `RIF\0`, version, flags, the `QPaC` format tag, expiry, a 36-byte content id) and a 448-byte encrypted key blob at `0x240`. `Parse` / `Read` decode one record; `ReadAll` / `WriteAll` handle a multi-title file (one record per sub-title); `Create(contentId, keyBlob=null, expiry)` builds a structural record (copying a supplied key blob verbatim or leaving it zero); `ToBytes` / `Write` serialize; `Validate`. Exposes `ContentId`, `TitleId`, `ServiceLabel`, `Expiry` / `IsNonExpiring`, `HasKeyBlob`. |
-| `ProsperoRifSet` (sealed) | A whole license file as the ordered set of records. `ReadFile` / `Read` / `FromRecords`, `Validate` (non-empty, whole-file size a positive multiple of `0x400`, per-record validity), `Summarize(appTitleId)` → `ProsperoRifSetSummary` (`n_rif`, per-record `ServiceID`, `has_app`, `n_ac`, size), `Describe`. |
-| `ProsperoEntitlementKey` (sealed) | The 128-bit content key (`entitlement_key`) the builder accepts as an alternative to a passcode. `FromBytes`, `ParseHex` / `ToHex`, `Value`, `IsZero`, `Validate`, and `ResolveMode(passcode, entitlementKey, out mode, out error)` (`ProsperoKeyMode`) enforcing the mutual-exclusivity rule. A validated carrier for supplied material; it never derives or forges a license key body. |
-| `ProsperoDebugLicense` (sealed) | The debug grant for a content id + passcode, where the mount key is recomputed from public inputs rather than granted. `Create(contentId, passcode=null)` (passcode defaults to 32 zeros), `RequiresRif` (always false), `DeriveEkpfs`, `DeriveImageEncryptionKeys(seed)`, `DeriveImageSignKey(seed)`, and `DeriveKeySet(seed)` → `ProsperoDebugKeySet` (EKPFS + AES-XTS tweak/data + sign key) delegate to `ProsperoPfsKeys`; `ToStructuralRif(expiry)` emits a zero-blob record for pipelines that expect a license file present; `Validate`. Holds no device secret. |
-
-The 448-byte key blob at `0x240` is encrypted with per-console material and cannot be produced
-off-console. `Create` covers the structural / templated path only.
-
----
-
-## `LibProsperoPkg.NpDrm` — content-info projection
-
-| Type | Purpose |
-|---|---|
-| `ProsperoNpDrmContentInfo` (sealed) | Projects a package header into the compact classification the mount path consumes before it accepts an image: container offset, content id, derived title id, `DrmType` (`0x70`), `ContentType` (`0x74`), `ContentFlags` (`0x78`), `IsNestedImage`, `IsFinalized`, and the decoded `PatchKind` (`ProsperoPatchKind`: `None` / `First` / `Subsequent` / `Delta` / `Cumulative`) with an `IsPatch` roll-up. `Read(path)` / `Read(stream)` parse and project; `FromPackage` projects a parsed `ProsperoPkg`; `ResolveContainerOffset` mirrors the container-offset switch on magic and version; `DeriveTitleId(contentId)`. |
-
----
-
-## `LibProsperoPkg.DiscBackup` — split disc-backup packages
-
-| Type | Purpose |
-|---|---|
-| `ProsperoDiscBackup` (sealed) | Opens a split disc-backup package (the ordered `app_0` / `app_sc` pieces) described by an `app.json` manifest and presents it as one package. `Open(path)`, `OpenPackageStream` / `ReassembleTo(stream/path, progress)`, `ReadPackage`, `ReadContentInfo`, `ComputePackageDigest` / `VerifyPackageDigest`, `ReadChunkCrc` / `VerifyChunkCrcHash` / `VerifyChunkCrcs(out mismatchChunk, progress)`, `FindImageKeyEntry`, `ExtractEntry` / `ExtractEntryBytes`. Props: `Directory`, `Manifest`, `OriginalFileSize`. |
-| `ProsperoDiscBackupManifest` (sealed) | Parses `app.json`: `NumberOfSplitFiles`, `OriginalFileSize`, `PackageDigest`, the ordered `Pieces` (`ProsperoDiscBackupPiece`: `DiscNumber`, `FileOffset`, `FileSize`, `Url`), `PlaygoChunkCrcHashValue`, `PlaygoChunkCrcUrl`. `Parse(json)`, `Read(path)`. |
-| `ProsperoConcatStream` (sealed) | A read-only, seekable stream that concatenates the piece windows without materializing a temporary file. |
-| `ProsperoPlaygoChunkCrc` (sealed) | Parses the headerless little-endian CRC-32C array (one value per 64 KiB chunk, from `app.crc`). `Parse`, `Read(path)`, `VerifyPackage(stream, out mismatchChunk, progress)`. |
-
-The EEKPFS key entry (id `0x20`) is returned as stored (encrypted); off-console key derivation from
-it is not implemented.
-
----
-
-## `LibProsperoPkg.Util` — low-level helpers
-
-Building blocks shared across the library. Most consumers use the higher-level types above; these
-are exposed for advanced use.
-
-- **`Crypto`** — SHA-256 / SHA3-256, HMAC-SHA-256, AES-CBC/CFB, RSA (PKCS#1) key wrapping, the PFS
-  key-generation primitives (`PfsGenCryptoKey`, `PfsGenEncKey`, `PfsGenSignKey`), `ComputeKeys`,
-  `CreateKeystone`, and `Xor`.
-- **`CryptoKeys`** — the key constants the signer and mount-key derivation use.
-- **`ProsperoCrc32C`** — CRC-32C (`Compute`, `Update`).
-- **`XtsBlockTransform`** — AES-XTS sector encrypt/decrypt.
-- Stream helpers: `OffsetStream`, `SubStream`, `StreamReader`, `WriterBase`, and the
-  `IMemoryReader` / `IMemoryAccessor` accessors with `MemoryMappedViewAccessor_`.
-
----
-
-## Shared library (C ABI)
-
-The library can be built with a flat C export surface and a matching `libprosperopkg.h` header.
-The committed project stays unchanged; build properties are injected at build time. Each build
-checks the exported symbol table and packages the library, header, license text, and a
-`SHA256SUMS` manifest as an artifact.
+### `ProsperoPackageBuilder`
 
 | Function | Purpose |
 |---|---|
-| `lpp_version` | Return the library version string. |
-| `lpp_abi_version` | Return the numeric ABI version of the export surface (`LPP_ABI_VERSION`). |
-| `lpp_last_error` | Return the last error message on the calling thread. |
-| `lpp_is_valid_content_id` / `lpp_is_valid_title_id` | Validate identifiers. |
-| `lpp_compose_content_id` | Compose a 36-char content id. |
-| `lpp_build_package` | Run the full build from a prepared folder. |
-| `lpp_build_package_ex` | Run the full build with the complete option set (`lpp_build_options`). |
-| `lpp_detect_package_type` | Return the package type of a file (`LPP_TYPE_*`). |
-| `lpp_build_inner_image` | Lay a folder out into an inner-PFS image (`LPP_FORM_*`). |
-| `lpp_encrypt_pfs_image` | AES-XTS-encrypt a plaintext inner-PFS image in place. |
-| `lpp_pack_pfs_image` / `lpp_unpack_pfs_image` | Pack / unpack a PFSv3 PFSC container. |
-| `lpp_is_self` / `lpp_is_elf` / `lpp_is_ucp` | Detect a SELF, a 64-bit ELF, or a UCP archive. |
-| `lpp_read_self_info` | Read the extended info and segment count from a SELF module. |
-| `lpp_make_fself` | Generate a fake-self from a 64-bit ELF. |
-| `lpp_make_fself_ex` | Generate a fake-self with explicit version and authority-id options. |
-| `lpp_make_fself_file` | Read an ELF from a path, fake-sign it, and write the result to a path. |
-| `lpp_fake_sign_folder` | Fake-sign every raw ELF module under a folder in place. |
-| `lpp_application_type_name` | Return the display name of an application type (`LPP_APP_TYPE_*`). |
-| `lpp_application_drm_type` | Return the generated `applicationDrmType` token for an application type. |
-| `lpp_parse_application_type` | Parse an application-type display name into its code. |
-| `lpp_read_auth_info` / `lpp_write_auth_info` | Read / write a SELF authentication-info sidecar. |
-| `lpp_read_npdrm_content_info` | Read the NpDrm content-info of a package (`lpp_npdrm_content_info`). |
-| `lpp_inspect_package` | Inspect a package without a key (`lpp_package_info`). |
-| `lpp_read_package_summary` | Read header and image-header fields (`lpp_package_summary`). |
-| `lpp_package_entry_count` / `lpp_read_package_entry` | Count entries / read one entry (`lpp_package_entry`). |
-| `lpp_list_package_files` / `lpp_list_package_files_ekpfs` | List the inner files by passcode or image key. |
-| `lpp_compare_containers` | List the differences between two metadata containers. |
-| `lpp_extract_package` / `lpp_extract_package_ekpfs` | Extract a package by passcode or image key. |
-| `lpp_validate_package` | Run the acceptance checks on a package. |
-| `lpp_merge_split_package_dir` | Merge split packages found in a directory. |
-| `lpp_package_homebrew` | Build a package from a homebrew folder. |
-| `lpp_inspect_launch_readiness` | Summarize the launch readiness of an application root (`lpp_launch_readiness`). |
-| `lpp_build_pfs_layout` | Lay a folder out into a plaintext inner-PFS image. |
-| `lpp_pfs_image_is_encrypted` / `lpp_decrypt_pfs_image` | Report encryption state / decrypt an inner image in place. |
-| `lpp_read_elf_header` | Read an ELF header (`lpp_elf_info`). |
-| `lpp_normalize_elf_module` | Normalize an ELF for use as a module. |
-| `lpp_ucp_validate_file` / `lpp_ucp_verify_digest_file` | Validate a content protection file / verify its digest. |
-| `lpp_ucp_build_from_directory` / `lpp_ucp_repair_digest_file` | Build a content protection file / repair its digest. |
-| `lpp_rif_record_count` / `lpp_read_rif_content_id` / `lpp_read_rif_summary` | Read the record count, first content id, or a summary (`lpp_rif_summary`). |
-| `lpp_rif_create` | Create a structural license record. |
-| `lpp_derive_image_key` | Derive the 32-byte image key from a content id and passcode. |
-| `lpp_entitlement_key_validate` | Validate a 32-hex-character entitlement key. |
-| `lpp_disc_backup_reassemble` / `lpp_disc_backup_verify` | Reassemble / verify a split disc backup. |
-| `lpp_disc_backup_content_info` / `lpp_disc_backup_verify_chunk_crcs` | Read a disc backup's content info / verify its chunk CRCs. |
-| `lpp_convert_backup` | Convert a decrypted application backup into a debug package. |
-| `lpp_encode_png_to_dds` | Encode a PNG file to a BC7 DDS texture. |
-| `lpp_build_playgo_chunk_dat` | Build a chunk descriptor file for a content id. |
-| `lpp_create_param_json` | Create a default param.json for a set of ids. |
+| `Build(options, logger, progress, cancellationToken)` | Builds a package and returns a `ProsperoBuildResult` |
+| `FakeSignModulesInPlace(folder, options, log)` | Signs the programs in a folder, for applications that start from a folder. Packages do not need it |
+| `CompareContainers(first, second)` | Lists the differences between the containers of two packages |
+| `BuildInnerPfsLayout`, `BuildInnerImage`, `EncryptPfsImage` | Create a single PFS image without a package |
+| `IsValidContentId`, `IsValidTitleId`, `ComposeContentId` | Check and create IDs |
 
-`lpp_build_package_ex` takes a pointer to `lpp_build_options`, a zero-initialized struct whose
-`struct_size` field is set to `sizeof(lpp_build_options)` before use. It carries the application
-type, badge and DRM overrides, param.json generation, inner compression, and the fake-self settings
-(version, firmware and authority-id) applied to raw ELF modules before packing. The trailing
-`license_free` field builds a DRM/license-free debug package; it is appended, so a smaller
-`struct_size` from an older caller leaves it disabled.
+| Class | Content |
+|---|---|
+| `ProsperoBuildOptions` | `Mode`, `OutputFormat`, `SourceFolder`, `Files`, `OutputFolder`, `OutputPath`, `Compress`, `ContentId`, `Passcode`, `Title`, `TitleId`, `Version`, `GenerateParamJsonIfMissing`, `ApplicationType`, `ContentBadgeType`, `FselfOptions`, `EntitlementKey`. `FromProject(path)` reads them from a GP5 project |
+| `ProsperoBuildResult` | `OutputPath` and `Warnings` |
+| `ProsperoPackageMode` | `Application`, `Homebrew`, `AdditionalContentData`, `AdditionalContentNoData` |
+| `ProsperoOutputFormat` | `DebugImage` is a complete package. `MetadataContainer` is only for tools, a console cannot install it |
+| `ProsperoApplicationType` | The type for a new `param.json`. Everything except `DemoApp` is a full version |
 
-Strings cross the boundary as UTF-8. String-output functions return the number of bytes written, or
-the negative of the required size (including the terminator) when the caller buffer is too small.
-Status functions return 0 on success and a negative value on failure, with the message available
-through `lpp_last_error`. Struct-output functions fill a caller-provided struct — `lpp_build_options`,
-`lpp_npdrm_content_info`, `lpp_package_info`, `lpp_rif_summary`, `lpp_package_summary`,
-`lpp_package_entry`, `lpp_elf_info`, and `lpp_launch_readiness` — whose `struct_size` field is set
-before use. Enums pass as ints; the header defines the `LPP_ABI_VERSION`, `LPP_MODE_*`,
-`LPP_OUTPUT_*`, `LPP_INNER_*`, `LPP_FORM_*`, `LPP_TYPE_*`, `LPP_APP_TYPE_*`, `LPP_PATCH_*`,
-`LPP_AUTH_CATEGORY_*`, `LPP_PARAM_DRM_*`, `LPP_ELF_MACHINE_*`, and `LPP_ENTRY_*` values.
+### `ProsperoBackupConverter`
+
+| Function | Purpose |
+|---|---|
+| `Convert(options, logger, progress, cancellationToken)` | Builds a package from a dump and returns a `ProsperoBackupConversionResult` |
+
+| Class | Content |
+|---|---|
+| `ProsperoBackupConversionOptions` | `BackupFolder`, `OutputFolder`, `DecryptedSubfolder` (`decrypted`), `ContentId`, `Passcode`, `Version`, `FselfOptions` |
+| `ProsperoBackupConversionResult` | `OutputPath`, `SubstitutedModules` (replaced programs), `PlaintextModules` (programs that were readable), `UnresolvedModules` (encrypted programs without a copy), `Warnings`, `LaunchReadiness` |
+
+---
+
+## `LibProsperoPkg.PKG`
+
+### Reading and extracting
+
+| Class | Purpose |
+|---|---|
+| `ProsperoPkgReader` | `Read(path)` gives the headers and entries as `ProsperoPkg`. `DetectType(path)` tells what a file is. `ReadEntry(...)` reads and decrypts one entry |
+| `ProsperoPackageReader` | Opens a package with its files: `Open(path, key)`, `Files`, `EmptyFolders`, `CopyTo(path, stream)`, `ReadStart(path, length)`, `Extract(folder, paths)`, `ReadEntry(entry)` |
+| `ProsperoPackageExtractor` | `Extract(...)` writes all files into a folder. `Inspect(path)` tells what is needed for it. `ListFiles(path, key)` only lists them |
+| `ProsperoExtractionKey` | `FromPasscode(passcode)`, `FromPasscode(contentId, passcode)`, `FromEkpfs(key)` for an image key with 32 bytes, `None` |
+| `ProsperoExtractionOptions` | `ExtractSystemFiles` (on), `ExtractOuterMetadata`, `OuterMetadataSubdirectory`, `IncludeNestedImageRaw` |
+| `ProsperoPkgValidator` | `Validate(path, expectedContentId)` checks the headers, `param.json` and the license. `VerifyChecksums(path)` reads everything and finds damaged files. Both return a list of checks as `ProsperoAcceptanceReport` |
+| `ProsperoPkgMerger` | `MergeDirectory(...)`, `Merge(...)` and `Validate(...)` for split packages |
+| `ProsperoNapsLayout` | `Parse(data)` reads the block table `naps_pkg_layout.dat` |
+
+`ProsperoPkg` has `Type`, `Header`, `Entries`, `Fih` (the first block), `Length`, `ContainerOffset`, `ContainerEnd` and `HasPlainImage`, which
+is true for fake-signed packages.
+
+### Building
+
+| Class | Purpose |
+|---|---|
+| `ProsperoSourceTree`, `ProsperoSourceFile` | The files for a package. `Read(folder)` lists a folder. `With`, `Without` and `Change` return a changed list, the files on the disk stay as they are |
+| `ProsperoPkgBuilder` | Builds a container for tools. Use `ProsperoPackageBuilder` for packages |
+| `ProsperoPkgSigner` | Signature of the container, and the keys that come from content ID and passcode |
+| `ProsperoCnt`, `ProsperoCntWriter`, `ProsperoCntEntryNames` | The container: its header, its entries and their names |
+| `ProsperoImageDigests` | The digests of the container that cover several parts of it |
+| `ProsperoSiArchive` | `WriteZip(files)` writes an archive like the one with the installation data |
+| `ProsperoSystemFiles` | Checks `npbind.dat`, `nptitle.dat`, `license.dat` and `license.info` |
+| `ProsperoDdsEncoder`, `ProsperoPngDecoder` | PNG pictures and BC7 textures |
+
+A list of files that differs from the folder:
+
+```csharp
+var files = ProsperoSourceTree.Read("/games/MyApp")
+    .Without("debug")
+    .With(new ProsperoSourceFile("data/settings.ini", "/other/settings.ini"));
+ProsperoPackageBuilder.Build(new ProsperoBuildOptions { Files = files, OutputFolder = "/packages" });
+```
+
+---
+
+## `LibProsperoPkg.GP5`
+
+| Class | Purpose |
+|---|---|
+| `Gp5Project` | `ReadFrom` and `WriteTo` for a file or stream, `Create(type, passcode)`, `ListFiles(projectFolder)` with all files that belong into the package |
+| `Gp5Creator` | `FromFolder(...)` makes a project that names the folder. `FromFolderExplicit(...)` names every file |
+| `Gp5Volume`, `Gp5Package`, `Gp5ChunkInfo` | Kind, passcode, key, chunks and scenarios |
+| `Gp5RootDir`, `Gp5Dir`, `Gp5File`, `Gp5EmptyDir`, `Gp5GlobalExclude` | Folders, files and masks |
+
+`Gp5Project.Layout` tells which of the two forms a project has: `Normal` with a `rootdir`, `Flat` with a list of files. Settings that the
+library does not know stay in the file.
+
+---
+
+## `LibProsperoPkg.Content`
+
+| Class | Purpose |
+|---|---|
+| `ProsperoFself` | `MakeFself(elf, options)` signs a program. `Renew(program, options)` brings a signed one into the form a package needs. `Parse`, `Validate`, `IsSelf`, `IsElf` |
+| `FselfOptions` | `AppVersion`, `FirmwareVersion`, `AuthorityId`, `NormalizeHeader`. The usual values are right for applications |
+| `ProsperoElfHeader` | Reads the header of an ELF file. `NormalizeForModule` corrects the one of a homebrew program |
+| `ProsperoLaunchReadiness` | `InspectAppRoot(folder)`, `InspectFiles(name, files)` and `InspectPackage(package)` list everything that keeps an application from starting. `InspectModule(path, data)` checks one program |
+| `ProsperoSelfAuthInfo` | Reads and writes `*.auth_info` files |
+| `ProsperoUcp` | Trophy archives: `Read`, `Build`, `BuildFromDirectory`, `Validate`, `VerifyDigest`, `WithRepairedDigest` |
+
+---
+
+## `LibProsperoPkg.License`
+
+| Class | Purpose |
+|---|---|
+| `ProsperoLicenseFiles` | `CreateLicense` and `CreateInfo` for the license of a package. `IsTestLicense` checks one like kstuff |
+| `ProsperoEntitlementKey` | The key of an add-on with 16 bytes: `ParseHex`, `ToHex`, `FromBytes` |
+| `ProsperoRif`, `ProsperoRifSet` | License files with one or several records |
+
+---
+
+## `LibProsperoPkg.Metadata`
+
+| Class | Purpose |
+|---|---|
+| `ProsperoParam` | `param.json`: `Load`, `Parse`, `CreateDefault`, `Save`, `ToJson` and a property for every known value |
+| `ProsperoManifest` | `manifest.json` of applications with a web interface |
+| `ProsperoDrmTypes`, `ProsperoIntentTypes`, `ProsperoParamLanguages`, `ProsperoParamCountries` | The possible values |
+
+---
+
+## `LibProsperoPkg.DiscBackup`
+
+| Class | Purpose |
+|---|---|
+| `ProsperoDiscBackup` | `Open(path)`, `PiecePaths`, `ReadPackage`, `OpenPackageStream`, `ReassembleTo` (checks every part on the way), `FindDamagedChunks`, `LocateChunk`, `VerifyChunkCrcs`, `VerifyPackageDigest`, `VerifyChunkCrcHash`, `ExtractEntry` |
+| `ProsperoDiscBackupManifest` | `app.json` |
+| `ProsperoPlaygoChunkCrc` | `app.crc` |
+| `ProsperoConcatStream` | Several files as one stream |
+
+---
+
+## `LibProsperoPkg.NpDrm`
+
+`ProsperoNpDrmContentInfo.Read(path)` tells what a package is for the console: content ID, title ID, license type, content type, and
+whether it is an update.
+
+---
+
+## `LibProsperoPkg.PlayGo`
+
+`ProsperoPlayGo` creates the files that describe the parts of an installation: `BuildChunkDat`, `BuildHashTable`, `BuildFicm`,
+`BuildChunkCrc`. `GetRightSprx` returns the library that every application has.
+
+---
+
+## `LibProsperoPkg.PFS` and `LibProsperoPkg.PFS.Compression`
+
+These classes work with images that are not in a package. A package has another form, see
+[Package format](ps5-pkg-format.md#3-the-image).
+
+| Class | Purpose |
+|---|---|
+| `ProsperoPfsLayout` | Makes an image from a folder |
+| `ProsperoPfsImage` | Encrypts and decrypts an image: `Encrypt`, `Decrypt`, `EncryptInPlace`, `DecryptInPlace`, `IsEncrypted`, `Inspect` |
+| `ProsperoPfsReader`, `ProsperoPfsExtractor` | Read an image and extract its files |
+| `ProsperoPfsKeys` | The keys of an image |
+| `ProsperoPfsc`, `ProsperoPfscEncoder`, `ProsperoPfscReader` | PFSC containers with zlib |
+| `ProsperoCompressedPfsImage`, `ProsperoCompressedPfsFile`, `ProsperoCompressedPfsFileWriter` | PFSC containers with Kraken (version 3) |
+| `ProsperoPfsShuffle` | The orders of bytes that a block can have before it is packed |
+
+---
+
+## `LibProsperoPkg.Util`
+
+Small helpers for the other classes: `Crypto`, `XtsBlockTransform` (AES-XTS), `ProsperoCrc32C`, and readers for files in memory.
+
+---
+
+## Library for C
+
+The library can be built as `libprosperopkg.so` or `libprosperopkg.dylib` with the header `libprosperopkg.h`. Programs that use it need
+no .NET. The workflows in `.github/workflows` build it for Linux and macOS.
+
+| Function | Purpose |
+|---|---|
+| `lpp_version`, `lpp_abi_version` | Version of the library and of its functions (`LPP_ABI_VERSION`) |
+| `lpp_last_error` | The last error message of the thread |
+| `lpp_keys_available` | 1 when the library has its keys |
+| **Building** | |
+| `lpp_build_package`, `lpp_build_package_ex` | Build a package from a folder. The second one takes `lpp_build_options` |
+| `lpp_convert_backup`, `lpp_convert_backup_ex` | Build a package from a dump |
+| `lpp_create_gp5`, `lpp_create_param_json` | Create a project or a `param.json` |
+| `lpp_is_valid_content_id`, `lpp_is_valid_title_id`, `lpp_compose_content_id` | Check and create IDs |
+| `lpp_application_type_name`, `lpp_parse_application_type`, `lpp_application_drm_type` | Names and values of the application types |
+| **Reading** | |
+| `lpp_detect_package_type`, `lpp_read_package_summary`, `lpp_inspect_package` | What a package is, and what its extraction needs |
+| `lpp_package_entry_count`, `lpp_read_package_entry` | Entries of the container |
+| `lpp_list_package_files`, `lpp_extract_package` | List and extract the files with a passcode |
+| `lpp_list_package_files_ekpfs`, `lpp_extract_package_ekpfs` | The same with an image key |
+| `lpp_validate_package`, `lpp_validate_package_report` | Check the headers, `param.json` and the license |
+| `lpp_verify_package`, `lpp_verify_package_report` | Compare a complete package with its own checksums |
+| `lpp_compare_containers` | List the differences between two containers |
+| `lpp_read_npdrm_content_info` | What a package is for the console |
+| `lpp_merge_split_package_dir` | Merge split packages |
+| `lpp_disc_backup_reassemble`, `lpp_disc_backup_verify`, `lpp_disc_backup_content_info`, `lpp_disc_backup_verify_chunk_crcs` | Disc backups |
+| **Programs** | |
+| `lpp_make_fself`, `lpp_make_fself_ex`, `lpp_make_fself_file`, `lpp_fake_sign_folder` | Sign programs |
+| `lpp_is_self`, `lpp_is_elf`, `lpp_read_self_info`, `lpp_read_elf_header`, `lpp_normalize_elf_module` | Read and correct programs |
+| `lpp_inspect_launch_readiness`, `lpp_launch_readiness_issues` | What keeps an application from starting |
+| `lpp_read_auth_info`, `lpp_write_auth_info` | `*.auth_info` files |
+| **Other files** | |
+| `lpp_rif_record_count`, `lpp_read_rif_content_id`, `lpp_read_rif_summary`, `lpp_rif_create`, `lpp_entitlement_key_validate` | Licenses |
+| `lpp_is_ucp`, `lpp_ucp_validate_file`, `lpp_ucp_verify_digest_file`, `lpp_ucp_build_from_directory`, `lpp_ucp_repair_digest_file` | Trophy archives |
+| `lpp_encode_png_to_dds`, `lpp_build_playgo_chunk_dat` | Textures and PlayGo data |
+| `lpp_build_pfs_layout`, `lpp_build_inner_image`, `lpp_encrypt_pfs_image`, `lpp_decrypt_pfs_image`, `lpp_pfs_image_is_encrypted`, `lpp_pack_pfs_image`, `lpp_unpack_pfs_image`, `lpp_derive_image_key` | Images without a package |
+
+Rules for all functions:
+
+- Text is UTF-8.
+- Functions that return text give the number of written bytes. When the buffer is too small they return the needed size as a negative
+  number. The size includes the zero at the end.
+- All others return 0 or a positive number, and a negative one after an error. `lpp_last_error` has the message.
+- Set `struct_size` of a struct to its size before you use it. `lpp_build_options` needs the exact size.
+
+```c
+#include "libprosperopkg.h"
+#include <stdio.h>
+
+int main(void)
+{
+    char path[1024], error[1024];
+    lpp_build_options options = { 0 };
+    options.struct_size = sizeof(options);
+    options.output_format = LPP_OUTPUT_DEBUG_IMAGE;
+    options.content_badge_type = -1;
+    options.source_folder = "/games/MyApp";
+    options.output_folder = "/packages";
+    if (lpp_build_package_ex(&options, path, sizeof(path)) == 0)
+        printf("%s\n", path);
+    else if (lpp_last_error(error, sizeof(error)) > 0)
+        printf("%s\n", error);
+    return 0;
+}
+```

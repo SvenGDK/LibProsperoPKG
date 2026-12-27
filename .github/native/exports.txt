@@ -34,6 +34,8 @@ lpp_read_rif_content_id
 lpp_read_rif_summary
 lpp_validate_package
 lpp_validate_package_report
+lpp_verify_package
+lpp_verify_package_report
 lpp_disc_backup_reassemble
 lpp_disc_backup_verify
 lpp_convert_backup
@@ -45,7 +47,6 @@ lpp_list_package_files
 lpp_list_package_files_ekpfs
 lpp_compare_containers
 lpp_merge_split_package_dir
-lpp_package_homebrew
 lpp_inspect_launch_readiness
 lpp_launch_readiness_issues
 lpp_build_pfs_layout

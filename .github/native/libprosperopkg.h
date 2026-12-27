@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 /* ABI version of the exported surface (see lpp_abi_version). Bumped when exports change. */
-#define LPP_ABI_VERSION 7
+#define LPP_ABI_VERSION 8
 
 /* Build mode (build `mode`). */
 #define LPP_MODE_APPLICATION                 0
@@ -35,14 +35,6 @@ extern "C" {
 /* Output container format (build `output_format`). */
 #define LPP_OUTPUT_METADATA_CONTAINER  0
 #define LPP_OUTPUT_DEBUG_IMAGE         1
-
-/* Inner-image codec (build `inner_compression`). */
-#define LPP_INNER_NONE               0
-#define LPP_INNER_ZLIB               1
-#define LPP_INNER_KRAKEN             2
-/* Installable data-first inner image: raw-concatenated per-file payloads described by a generated
- * naps_pkg_layout.dat. This is the recommended codec for installable homebrew packages. */
-#define LPP_INNER_NWONLY_DATA_FIRST  3
 
 /* Inner-image form (lpp_build_inner_image `form`). */
 #define LPP_FORM_PLAINTEXT         0
@@ -72,13 +64,15 @@ extern "C" {
 /* Authentication-info authority category (lpp_read_auth_info `category`). */
 #define LPP_AUTH_CATEGORY_UNKNOWN     0x00
 #define LPP_AUTH_CATEGORY_FAKE        0x31
+#define LPP_AUTH_CATEGORY_TEST        0x41
 #define LPP_AUTH_CATEGORY_GENUINE     0x45
 #define LPP_AUTH_CATEGORY_PRIVILEGED  0x48
 
 /* param.json DRM type (lpp_create_param_json `drm_type`). */
 #define LPP_PARAM_DRM_STANDARD  0
 #define LPP_PARAM_DRM_FREE      1
-#define LPP_PARAM_DRM_FREEMIUM  2
+#define LPP_PARAM_DRM_UPGRADABLE 2
+#define LPP_PARAM_DRM_DEMO      3
 
 /* GP5 volume type (lpp_create_gp5 `volume_type`). */
 #define LPP_GP5_VOLUME_APP         0
@@ -91,63 +85,65 @@ extern "C" {
 #define LPP_ELF_MACHINE_AARCH64  0xB7
 
 /* Package entry id (lpp_package_entry.id). */
-#define LPP_ENTRY_UNKNOWN               0x0000
-#define LPP_ENTRY_DIGESTS               0x0001
-#define LPP_ENTRY_ENTRY_KEYS            0x0010
-#define LPP_ENTRY_IMAGE_KEY             0x0020
-#define LPP_ENTRY_GENERAL_DIGESTS       0x0080
-#define LPP_ENTRY_METAS                 0x0100
-#define LPP_ENTRY_ENTRY_NAMES           0x0200
-#define LPP_ENTRY_LICENSE_DAT           0x0400
-#define LPP_ENTRY_LICENSE_INFO          0x0401
-#define LPP_ENTRY_PARAM_JSON            0x1000
-#define LPP_ENTRY_PARAM_SFO             0x1001
-#define LPP_ENTRY_ICON0_PNG             0x1200
-#define LPP_ENTRY_PIC0_PNG              0x1220
-#define LPP_ENTRY_SND0_AT9              0x1240
-#define LPP_ENTRY_ICON0_DDS             0x1280
-#define LPP_ENTRY_PIC0_DDS              0x12A0
-#define LPP_ENTRY_PIC1_DDS              0x12C0
-#define LPP_ENTRY_PLAYGO_CHUNK_DAT      0x1300
-#define LPP_ENTRY_PLAYGO_CHUNK_SHA      0x1301
-#define LPP_ENTRY_PLAYGO_MANIFEST_XML   0x1302
-#define LPP_ENTRY_PIC2_DDS              0x2060
+#define LPP_ENTRY_UNKNOWN                 0x0000
+#define LPP_ENTRY_DIGESTS                 0x0001
+#define LPP_ENTRY_ENTRY_KEYS              0x0010
+#define LPP_ENTRY_IMAGE_KEY               0x0020
+#define LPP_ENTRY_GENERAL_DIGESTS         0x0080
+#define LPP_ENTRY_METAS                   0x0100
+#define LPP_ENTRY_ENTRY_NAMES             0x0200
+#define LPP_ENTRY_LICENSE_DAT             0x0400
+#define LPP_ENTRY_LICENSE_INFO            0x0401
+#define LPP_ENTRY_NPTITLE_DAT             0x0402
+#define LPP_ENTRY_NPBIND_DAT              0x0403
+#define LPP_ENTRY_PARAM_SFO               0x1000
+#define LPP_ENTRY_PLAYGO_CHUNK_DAT        0x1001
+#define LPP_ENTRY_PLAYGO_CHUNK_SHA        0x1002
+#define LPP_ENTRY_PLAYGO_MANIFEST_XML     0x1003
+#define LPP_ENTRY_PIC1_PNG                0x1006
+#define LPP_ENTRY_ICON0_PNG               0x1200
+#define LPP_ENTRY_PIC0_PNG                0x1220
+#define LPP_ENTRY_SND0_AT9                0x1240
+#define LPP_ENTRY_ICON0_DDS               0x1280
+#define LPP_ENTRY_PIC0_DDS                0x12A0
+#define LPP_ENTRY_PIC1_DDS                0x12C0
+#define LPP_ENTRY_PARAM_JSON              0x2000
+#define LPP_ENTRY_PLAYGO_HASH_TABLE_DAT   0x2010
+#define LPP_ENTRY_PLAYGO_FICM_DAT         0x2011
+#define LPP_ENTRY_PIC2_PNG                0x2040
+#define LPP_ENTRY_PIC2_DDS                0x2060
 
 /*
- * Full option set for lpp_build_package_ex. Zero-initialize the whole struct, set struct_size to
- * sizeof(lpp_build_options), then fill the fields you need. Any string pointer may be NULL; a NULL
- * or empty `passcode` uses the 32-zero default, and a NULL or empty `version` uses "01.00". Set
- * `content_badge_type` to a negative value to omit it. Set `has_authority_id` to 1 to apply
- * `authority_id`; otherwise it is derived from the ELF during fake-signing. Set `license_free`
- * to 1 to produce a DRM/license-free debug package (fake-signs modules and forces the free DRM
- * bucket). `license_free` is an appended field: a smaller `struct_size` leaves it disabled.
+ * All options for lpp_build_package_ex. Zero-initialize the whole struct, set struct_size to
+ * sizeof(lpp_build_options), then fill the fields you need. Another struct_size gives an error, because
+ * the fields differ between versions of the library. Any string pointer may be NULL. Without `passcode` the
+ * package gets 32 zeros. Without `content_id` and `version` the ones of param.json are used. Set
+ * `content_badge_type` to a negative value to omit it. Set `has_authority_id` to 1 to apply `authority_id`;
+ * otherwise the programs get the usual one for their type. All programs are always fake-signed, and the package
+ * has a license for the full version.
  */
 typedef struct lpp_build_options {
     int32_t struct_size;            /* sizeof(lpp_build_options) */
     int32_t mode;                   /* LPP_MODE_* */
     int32_t output_format;          /* LPP_OUTPUT_* */
-    int32_t inner_compression;      /* LPP_INNER_* */
-    int32_t application_type;       /* LPP_APP_TYPE_* */
+    int32_t application_type;       /* LPP_APP_TYPE_*, for a generated param.json */
     int32_t content_badge_type;     /* < 0 to omit */
     int32_t generate_param_json;    /* 0/1 (generate param.json when the source lacks one) */
-    int32_t compress_inner_image;   /* 0/1 (zlib PFSC inner image) */
-    int32_t fake_sign_self;         /* 0/1 (fake-sign raw ELF modules before packing) */
     int32_t has_authority_id;       /* 0/1 (apply authority_id below) */
+    int32_t reserved;               /* 0 */
 
-    uint64_t app_version;           /* fake-self application version */
-    uint64_t firmware_version;      /* fake-self firmware version */
-    uint64_t authority_id;          /* fake-self authority-id override (see has_authority_id) */
+    uint64_t app_version;           /* version of the application in the programs */
+    uint64_t firmware_version;      /* version of the firmware in the programs */
+    uint64_t authority_id;          /* authority id of the programs (see has_authority_id) */
 
     const char* source_folder;
     const char* output_folder;
-    const char* content_id;
-    const char* passcode;           /* NULL/empty -> 32 zeroes */
+    const char* content_id;         /* NULL/empty -> the one of param.json */
+    const char* passcode;           /* NULL/empty -> 32 zeros */
     const char* title;
     const char* title_id;
-    const char* version;            /* NULL/empty -> "01.00" */
-    const char* application_drm_type; /* NULL -> derived from application_type */
-
-    int32_t license_free;           /* 0/1 (DRM/license-free debug package: fake-sign + free bucket) */
+    const char* version;            /* NULL/empty -> the one of param.json, or "01.00" */
+    const char* entitlement_key;    /* 32 hexadecimal digits for an add-on, NULL/empty -> zeros */
 } lpp_build_options;
 
 /*
@@ -258,8 +254,7 @@ typedef struct lpp_elf_info {
 } lpp_elf_info;
 
 /*
- * Launch-readiness summary filled by lpp_inspect_launch_readiness and, optionally, by
- * lpp_package_homebrew. Zero-initialize before the call.
+ * Launch-readiness summary filled by lpp_inspect_launch_readiness. Zero-initialize before the call.
  */
 typedef struct lpp_launch_readiness {
     int32_t struct_size;              /* sizeof(lpp_launch_readiness) */
@@ -302,9 +297,9 @@ int lpp_compose_content_id(const char* publisher, const char* title_id, const ch
                            char* out_buffer, int capacity);
 
 /*
- * Builds a package from a prepared source folder. `passcode` and `version` may be NULL/empty
- * to accept their defaults (a 32-zero passcode and "01.00"). On success the output path is
- * written to `out_path` and the function returns 0. On failure it returns a negative value;
+ * Builds a fake-signed package from a prepared source folder. `passcode` may be NULL/empty for 32 zeros,
+ * `content_id` and `version` for the ones of param.json. `reserved` is not used; pass 0. On success the
+ * output path is written to `out_path` and the function returns 0. On failure it returns a negative value;
  * call lpp_last_error for a description.
  */
 int lpp_build_package(const char* source_folder,
@@ -316,13 +311,12 @@ int lpp_build_package(const char* source_folder,
                       const char* version,
                       int mode,
                       int output_format,
-                      int inner_compression,
+                      int reserved,
                       char* out_path,
                       int out_path_capacity);
 
 /*
- * Builds a package using the full option set in `options` (application type, fake-signing,
- * param.json generation, inner compression, badge and DRM overrides). Zero-initialize the struct
+ * Builds a fake-signed package using all options in `options`. Zero-initialize the struct
  * and set struct_size = sizeof(lpp_build_options). On success writes the output path to `out_path`
  * and returns 0; on failure returns a negative value (call lpp_last_error).
  */
@@ -418,9 +412,9 @@ int lpp_make_fself_file(const char* elf_path, const char* out_path,
 
 /*
  * Fake-signs every raw ELF module under `source_folder` in place (eboot.bin, *.elf, *.prx,
- * *.sprx). Files already SELF, or that are not a 64-bit ELF, are skipped. The version/authority
- * arguments match lpp_make_fself_ex. Returns the number of modules converted, or -1 on failure
- * (call lpp_last_error).
+ * *.sprx). Programs that other tools have fake-signed get the form a package needs. A package does not
+ * need this function, because its programs are always signed. The version/authority arguments match
+ * lpp_make_fself_ex. Returns the number of modules converted, or -1 on failure (call lpp_last_error).
  */
 int lpp_fake_sign_folder(const char* source_folder,
                          uint64_t app_version, uint64_t firmware_version,
@@ -433,8 +427,8 @@ int lpp_fake_sign_folder(const char* source_folder,
 int lpp_application_type_name(int application_type, char* out_buffer, int capacity);
 
 /*
- * Copies the generated param.json applicationDrmType token ("free" / "standard" / "freemium") for
- * an application type (LPP_APP_TYPE_*) into `out_buffer`. Returns the number of bytes written, or a
+ * Copies the applicationDrmType for param.json into `out_buffer`: "demo" for a demo, "standard" for
+ * every other application type (LPP_APP_TYPE_*). Returns the number of bytes written, or a
  * negative value (call lpp_last_error).
  */
 int lpp_application_drm_type(int application_type, char* out_buffer, int capacity);
@@ -446,7 +440,7 @@ int lpp_application_drm_type(int application_type, char* out_buffer, int capacit
 int lpp_parse_application_type(const char* name);
 
 /*
- * Reads a SELF authentication-info sidecar (a 0x88-byte *.auth_info record). Any output pointer
+ * Reads a file with the rights of a program (*.auth_info, 0x88 bytes). Any output pointer
  * may be NULL; `capabilities4` and `attributes4` each point to four 64-bit words, and `category`
  * receives the authority category (LPP_AUTH_CATEGORY_*). Returns 0 on success, or -1 on failure
  * (call lpp_last_error).
@@ -455,7 +449,7 @@ int lpp_read_auth_info(const char* path, uint64_t* paid,
                        uint64_t* capabilities4, uint64_t* attributes4, int* category);
 
 /*
- * Builds a SELF authentication-info sidecar from supplied fields and writes it to `path`.
+ * Writes a file with the rights of a program to `path`.
  * `capabilities4` and `attributes4` each point to four 64-bit words, or may be NULL to write
  * zeroes. Returns 0 on success, or -1 on failure (call lpp_last_error).
  */
@@ -463,7 +457,7 @@ int lpp_write_auth_info(const char* path, uint64_t paid,
                         const uint64_t* capabilities4, const uint64_t* attributes4);
 
 /*
- * Reads and projects the NpDrm content-info of the package at `path` into `out_info`. Returns 0
+ * Reads what the package at `path` is for the console into `out_info`. Returns 0
  * on success, or -1 on failure (call lpp_last_error).
  */
 int lpp_read_npdrm_content_info(const char* path, lpp_npdrm_content_info* out_info);
@@ -511,7 +505,7 @@ int lpp_read_rif_content_id(const char* path, char* out_buffer, int capacity);
 int lpp_read_rif_summary(const char* path, const char* app_title_id, lpp_rif_summary* out_summary);
 
 /*
- * Runs the structural acceptance-gate checks on the package at `path`. `expected_content_id` may be
+ * Checks the headers, param.json and the license of the package at `path`. `expected_content_id` may be
  * NULL to skip the content-id match. The pass, warning and fail counts are written to the output
  * pointers when non-NULL. Returns 1 when accepted (no failing check), 0 when rejected, or -1 on
  * error (call lpp_last_error).
@@ -520,7 +514,7 @@ int lpp_validate_package(const char* path, const char* expected_content_id,
                          int* pass_count, int* warn_count, int* fail_count);
 
 /*
- * Runs the structural acceptance-gate checks on the package at `path` and writes each check as one
+ * Checks the headers, param.json and the license of the package at `path` and writes each check as one
  * line ("[Status] Name: Detail") into `out_buffer`. `expected_content_id` may be NULL to skip the
  * content-id match. Follows the string-output convention (bytes written, or the negative required
  * size).
@@ -529,43 +523,56 @@ int lpp_validate_package_report(const char* path, const char* expected_content_i
                                 char* out_buffer, int capacity);
 
 /*
+ * Reads the complete package at `path` and compares it with its own checksums. This finds damaged downloads and
+ * copies. The counts are written to the output pointers when non-NULL. The image of a package from the store is
+ * encrypted, so it counts as not checked. Returns 1 when nothing is damaged, 0 when something is, or -1 on
+ * error (call lpp_last_error).
+ */
+int lpp_verify_package(const char* path, int* pass_count, int* fail_count, int* not_checked_count);
+
+/*
+ * The same as lpp_verify_package, with each check as one line ("[Status] Name: Detail") in `out_buffer`. Follows
+ * the string-output convention (bytes written, or the negative required size).
+ */
+int lpp_verify_package_report(const char* path, char* out_buffer, int capacity);
+
+/*
  * Reassembles a split disc-backup package (from an app.json path or a directory that contains one)
- * into a single package file at `output_path`. Returns the number of bytes written on success, or
- * -1 on failure (call lpp_last_error).
+ * into a single package file at `output_path`. Every part is checked with app.crc on the way. A damaged part is
+ * an error, and no file is written. Returns the number of bytes written on success, or -1 on failure (call
+ * lpp_last_error).
  */
 long long lpp_disc_backup_reassemble(const char* manifest_path, const char* output_path);
 
 /*
- * Verifies a split disc-backup package. The package-digest and chunk-CRC results are written to the
- * output pointers (1 = match, 0 = mismatch) when non-NULL. Returns 0 on success, or -1 on failure
- * (call lpp_last_error).
+ * Compares a split disc-backup package with the two hashes in app.json: the one of the container header and the
+ * one of app.crc. The results are written to the output pointers (1 = match, 0 = mismatch) when non-NULL.
+ * lpp_disc_backup_verify_chunk_crcs checks the complete package. Returns 0 on success, or -1 on failure (call
+ * lpp_last_error).
  */
 int lpp_disc_backup_verify(const char* manifest_path, int* digest_ok, int* chunk_crc_ok);
 
 /*
- * Converts a decrypted application backup into a debug package. Substitutes each signed executable
- * with its raw ELF from the decrypted subtree, fake-signs the modules, and builds a debug image whose
- * mount key derives from the content id and passcode. `content_id` and `version` may be NULL/empty to
- * take them from the backup's param.json; `passcode` may be NULL/empty for the all-zero default. The
- * substituted-module count is written to `substituted_count` when non-NULL. The output path is written
- * into `out_path` as UTF-8. Returns 0 on success, or -1 on failure (call lpp_last_error).
+ * Converts the backup of an application into a fake-signed package. Encrypted programs are replaced by their
+ * readable copies in the folder "decrypted". `content_id` and `version` may be NULL/empty to take them from
+ * param.json; `passcode` may be NULL/empty for 32 zeros. The number of replaced programs is written to
+ * `substituted_count` when non-NULL. The output path is written into `out_path` as UTF-8. The backup itself is
+ * only read. Returns 0 on success, or -1 on failure (call lpp_last_error).
  */
 int lpp_convert_backup(const char* backup_folder, const char* output_folder, const char* content_id,
                        const char* passcode, const char* version, int* substituted_count,
                        char* out_path, int out_path_capacity);
 
 /*
- * Converts a decrypted application backup into a debug package with the full option set. Extends
- * lpp_convert_backup with the name of the decrypted-module subtree (`decrypted_subfolder`, NULL/empty
- * for "decrypted"), a flag to drop the backup's own right.sprx so the embedded debug module is
- * injected instead (`use_embedded_right_sprx`), and the inner-image codec (`inner_compression`,
- * LPP_INNER_*). The substituted, plaintext and unresolved module counts are written to the output
- * pointers when non-NULL. The output path is written to `out_path`. Returns 0 on success, or -1 on
- * failure (call lpp_last_error).
+ * The same as lpp_convert_backup, with the name of the folder with the readable programs
+ * (`decrypted_subfolder`, NULL/empty for "decrypted"). `reserved1` and `reserved2` are not used; pass 0. The
+ * numbers of replaced programs, of programs that were readable already, and of encrypted programs without a
+ * copy are written to the output pointers when non-NULL. The output path is written to `out_path`. Returns 0 on
+ * success, or -1 on failure (call lpp_last_error).
  */
 int lpp_convert_backup_ex(const char* backup_folder, const char* output_folder, const char* content_id,
                           const char* passcode, const char* version, const char* decrypted_subfolder,
-                          int use_embedded_right_sprx, int inner_compression, int* substituted_count,
+                          int reserved1, int reserved2, int* substituted_count,
                           int* plaintext_count, int* unresolved_count,
                           char* out_path, int out_path_capacity);
 
@@ -616,17 +623,6 @@ int lpp_compare_containers(const char* reference_path, const char* candidate_pat
  */
 int lpp_merge_split_package_dir(const char* input_dir, const char* output_dir, int compute_digest,
                                 char* out_buffer, int capacity);
-
-/*
- * Builds a package from a homebrew folder. `content_id`, `title` and `version` may be NULL/empty to
- * take defaults; `passcode` may be NULL/empty for the 32-zero default; `module_name` may be
- * NULL/empty for "eboot.bin". When non-NULL, `out_readiness` receives the launch-readiness summary.
- * Writes the output path to `out_path`. Returns 0 on success, or -1 on failure (call lpp_last_error).
- */
-int lpp_package_homebrew(const char* homebrew_folder, const char* output_folder, const char* content_id,
-                         const char* passcode, const char* title, const char* version,
-                         const char* module_name, int inner_compression,
-                         lpp_launch_readiness* out_readiness, char* out_path, int out_path_capacity);
 
 /*
  * Inspects an application root and fills `out_readiness` with its launch-readiness summary. Returns
@@ -715,8 +711,8 @@ long long lpp_rif_create(const char* content_id, long long expiry, const char* o
 int lpp_derive_image_key(const char* content_id, const char* passcode, unsigned char* out32);
 
 /*
- * Validates a 32-hex-character entitlement key. Returns 1 when valid, 0 when invalid, or -1 on
- * failure (call lpp_last_error).
+ * Validates the entitlement key of an add-on: 32 hexadecimal digits. Returns 1 when valid, 0 when invalid,
+ * or -1 on failure (call lpp_last_error).
  */
 int lpp_entitlement_key_validate(const char* hex);
 

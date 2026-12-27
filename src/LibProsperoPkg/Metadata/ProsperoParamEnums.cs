@@ -14,14 +14,17 @@ namespace LibProsperoPkg.Metadata;
 /// <summary>The <c>applicationDrmType</c> token carried by a <c>param.json</c> document.</summary>
 public enum ProsperoDrmType
 {
-    /// <summary>A paid package (<c>standard</c>).</summary>
+    /// <summary>A full application with a license (<c>standard</c>).</summary>
     Standard,
 
-    /// <summary>A package with no purchase requirement (<c>free</c>).</summary>
+    /// <summary>An application without a license (<c>free</c>).</summary>
     Free,
 
-    /// <summary>A free-to-play package with in-application purchases (<c>freemium</c>).</summary>
-    Freemium,
+    /// <summary>A trial that becomes the full application with another license (<c>upgradable</c>).</summary>
+    Upgradable,
+
+    /// <summary>A demo (<c>demo</c>).</summary>
+    Demo,
 }
 
 /// <summary>The <c>intentType</c> token of a <c>gameIntent.permittedIntents</c> entry.</summary>
@@ -43,15 +46,19 @@ public static class ProsperoDrmTypes
     /// <summary>Token for <see cref="ProsperoDrmType.Free"/>.</summary>
     public const string Free = "free";
 
-    /// <summary>Token for <see cref="ProsperoDrmType.Freemium"/>.</summary>
-    public const string Freemium = "freemium";
+    /// <summary>Token for <see cref="ProsperoDrmType.Upgradable"/>.</summary>
+    public const string Upgradable = "upgradable";
+
+    /// <summary>Token for <see cref="ProsperoDrmType.Demo"/>.</summary>
+    public const string Demo = "demo";
 
     /// <summary>Returns the <c>param.json</c> token for <paramref name="type"/>.</summary>
     public static string ToToken(ProsperoDrmType type) => type switch
     {
         ProsperoDrmType.Standard => Standard,
         ProsperoDrmType.Free => Free,
-        ProsperoDrmType.Freemium => Freemium,
+        ProsperoDrmType.Upgradable => Upgradable,
+        ProsperoDrmType.Demo => Demo,
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 
@@ -61,8 +68,9 @@ public static class ProsperoDrmTypes
     {
         Standard => ProsperoDrmType.Standard,
         Free => ProsperoDrmType.Free,
-        Freemium => ProsperoDrmType.Freemium,
-        _ => throw new ArgumentException($"Unknown applicationDrmType token '{token}'.", nameof(token)),
+        Upgradable => ProsperoDrmType.Upgradable,
+        Demo => ProsperoDrmType.Demo,
+        _ => throw new ArgumentException($"'{token}' is no value for applicationDrmType.", nameof(token)),
     };
 
     /// <summary>Tries to parse a token into a <see cref="ProsperoDrmType"/>.</summary>
@@ -72,7 +80,8 @@ public static class ProsperoDrmTypes
         {
             case Standard: type = ProsperoDrmType.Standard; return true;
             case Free: type = ProsperoDrmType.Free; return true;
-            case Freemium: type = ProsperoDrmType.Freemium; return true;
+            case Upgradable: type = ProsperoDrmType.Upgradable; return true;
+            case Demo: type = ProsperoDrmType.Demo; return true;
             default: type = default; return false;
         }
     }
@@ -101,7 +110,7 @@ public static class ProsperoIntentTypes
     {
         LaunchActivity => ProsperoIntentType.LaunchActivity,
         JoinSession => ProsperoIntentType.JoinSession,
-        _ => throw new ArgumentException($"Unknown intentType token '{token}'.", nameof(token)),
+        _ => throw new ArgumentException($"'{token}' is no value for intentType.", nameof(token)),
     };
 }
 
@@ -224,7 +233,7 @@ public static class ProsperoParamLanguages
     [
         "ja-JP", "en-US", "fr-FR", "es-ES", "de-DE", "it-IT", "nl-NL", "pt-PT", "ru-RU", "ko-KR",
         "zh-Hant", "zh-Hans", "fi-FI", "sv-SE", "da-DK", "no-NO", "pl-PL", "pt-BR", "es-419", "tr-TR",
-        "en-GB", "ar-AE", "fr-CA", "cs-CZ", "hu-HU", "el-GR", "ro-RO", "th-TH", "vi-VN", "id-ID",
+        "en-GB", "ar-AE", "fr-CA", "cs-CZ", "hu-HU", "el-GR", "ro-RO", "th-TH", "vi-VN", "id-ID", "uk-UA",
     ];
 
     private static readonly HashSet<string> CodeSet = new(CodesArray, StringComparer.Ordinal);

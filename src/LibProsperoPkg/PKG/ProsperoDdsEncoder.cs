@@ -1,30 +1,18 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PS5 sce_sys DDS (texture) encoder. Next to each of the icon0.png / pic0.png / pic1.png /
-// pic2.png media files, a same-named *.dds re-encode of the image is created (entry ids
-// 0x1280 / 0x12A0 / 0x12C0 / 0x2060). These are DX10 DDS files holding a single, full-resolution,
-// no-mipmap surface in DXGI_FORMAT_BC7_UNORM (0x62) — e.g. icon0.dds is 512x512 (262292 bytes)
-// and pic*.dds are 3840x2160 (8294548 bytes), exactly 148 header bytes + width*height BC7 payload
-// bytes.
-//
-// This file produces deterministic DDS headers and a spec-conformant BC7 payload using mode 6
-// (single subset, RGBA, 7-bit endpoints + per-endpoint p-bit, 16 four-bit indices). Mode 6 is the
-// simplest BC7 block that still covers the full RGBA range, so the output is a valid BC7 texture
-// the console GPU can sample.
-
+// Creates the DDS files of the pictures in sce_sys: icon0.dds, pic0.dds, pic1.dds and pic2.dds have the same
+// content as the PNG files with these names. The console shows the DDS files. They have one picture in the
+// texture format BC7 without smaller copies: 148 bytes for the header, then 16 bytes for every 4 x 4 pixels.
 #nullable enable
 
+using LibProsperoPkg.Util;
 using System;
 using System.IO;
 
 namespace LibProsperoPkg.PKG;
 
-/// <summary>
-/// PNG-to-DDS (BC7) re-encoder for the PS5 <c>sce_sys</c> icon/pic media. Produces a
-/// DX10 <c>DXGI_FORMAT_BC7_UNORM</c> DDS with no mipmaps, matching the surface dimensions and
-/// header layout of the standard <c>icon0.dds</c> / <c>pic0.dds</c> / <c>pic1.dds</c> / <c>pic2.dds</c>.
-/// </summary>
+/// <summary>Creates the DDS pictures of a package from PNG files. See the file header.</summary>
 public static class ProsperoDdsEncoder
 {
     /// <summary>The total size, in bytes, of the DDS magic + DDS_HEADER + DDS_HEADER_DXT10 prefix.</summary>
@@ -32,10 +20,6 @@ public static class ProsperoDdsEncoder
 
     /// <summary>DXGI_FORMAT_BC7_UNORM, the texture format used by the PS5 sce_sys *.dds files.</summary>
     private const uint DxgiFormatBc7Unorm = 98; // 0x62
-
-    // BC7 4-bit index interpolation weights (aWeight4 from the BC7 spec).
-    private static readonly int[] Weights4 =
-        { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
 
     /// <summary>
     /// Decodes <paramref name="pngBytes"/> and re-encodes it as a BC7 DX10 DDS file (full
@@ -48,7 +32,7 @@ public static class ProsperoDdsEncoder
 
         ProsperoPngDecoder.Image image = ProsperoPngDecoder.Decode(pngBytes);
         if (image.Width <= 0 || image.Height <= 0)
-            throw new InvalidDataException("Image has no pixels.");
+            throw new InvalidDataException("The picture has no pixels.");
 
         return EncodeRgbaToDds(image.Rgba, image.Width, image.Height);
     }
@@ -61,9 +45,9 @@ public static class ProsperoDdsEncoder
     public static byte[] EncodeRgbaToDds(byte[] rgba, int width, int height)
     {
         if (width <= 0 || height <= 0)
-            throw new ArgumentOutOfRangeException(nameof(width), "Invalid image dimensions.");
+            throw new ArgumentOutOfRangeException(nameof(width), "The picture has an impossible size.");
         if (rgba.Length < width * height * 4)
-            throw new ArgumentException("RGBA buffer is smaller than width*height*4.", nameof(rgba));
+            throw new ArgumentException("The picture has fewer pixels than its size needs.", nameof(rgba));
 
         int blocksX = (width + 3) / 4;
         int blocksY = (height + 3) / 4;
@@ -75,17 +59,17 @@ public static class ProsperoDdsEncoder
         // dwWidth/dwHeight are the true image dimensions; block padding is implicit in the BC7 format.
         WriteHeader(dds, width, height, (uint)payloadSize);
 
-        int offset = HeaderSize;
-        var block = new byte[16 * 4];
-        for (int by = 0; by < blocksY; by++)
+        ParallelWork.Run(blocksY, Environment.ProcessorCount, by =>
         {
+            var encoder = new ProsperoBc7Encoder();
+            Span<byte> block = stackalloc byte[16 * 4];
+            Span<byte> target = dds.AsSpan(HeaderSize + (by * blocksX * ProsperoBc7Encoder.BlockSize), blocksX * ProsperoBc7Encoder.BlockSize);
             for (int bx = 0; bx < blocksX; bx++)
             {
                 GatherBlock(rgba, width, height, bx * 4, by * 4, block);
-                EncodeBlockMode6(block, dds, offset);
-                offset += 16;
+                encoder.Encode(block, target.Slice(bx * ProsperoBc7Encoder.BlockSize, ProsperoBc7Encoder.BlockSize));
             }
-        }
+        });
 
         return dds;
     }
@@ -124,7 +108,7 @@ public static class ProsperoDdsEncoder
     }
 
     // Copies a 4x4 RGBA block from (x0,y0); pixels past the image edge repeat the nearest valid pixel.
-    private static void GatherBlock(byte[] rgba, int width, int height, int x0, int y0, byte[] block)
+    private static void GatherBlock(byte[] rgba, int width, int height, int x0, int y0, Span<byte> block)
     {
         for (int y = 0; y < 4; y++)
         {
@@ -141,133 +125,4 @@ public static class ProsperoDdsEncoder
             }
         }
     }
-
-    // Encodes 16 RGBA pixels into a single BC7 mode-6 block written little-endian at dst[offset..offset+16).
-    private static void EncodeBlockMode6(byte[] block, byte[] dst, int offset)
-    {
-        // 1) Bounding-box endpoints over the block.
-        var min = new int[4] { 255, 255, 255, 255 };
-        var max = new int[4] { 0, 0, 0, 0 };
-        for (int i = 0; i < 16; i++)
-        {
-            int p = i * 4;
-            for (int c = 0; c < 4; c++)
-            {
-                int v = block[p + c];
-                if (v < min[c]) min[c] = v;
-                if (v > max[c]) max[c] = v;
-            }
-        }
-
-        // 2) Quantize each endpoint to a 7-bit base + shared 1-bit p-bit (reconstructed = (base<<1)|p).
-        QuantizeEndpoint(min, out int[] base0, out int p0, out int[] e0);
-        QuantizeEndpoint(max, out int[] base1, out int p1, out int[] e1);
-
-        // 3) Pick the best 4-bit index per pixel against the reconstructed endpoint line.
-        var indices = new int[16];
-        for (int i = 0; i < 16; i++)
-            indices[i] = BestIndex(e0, e1, block, i * 4);
-
-        // 4) Anchor rule: index[0] must have its high bit clear (value < 8). If not, swap the two
-        // endpoints and invert all indices — the decoded result is identical.
-        if (indices[0] >= 8)
-        {
-            (base0, base1) = (base1, base0);
-            (p0, p1) = (p1, p0);
-            for (int i = 0; i < 16; i++)
-                indices[i] = 15 - indices[i];
-        }
-
-        // 5) Pack the 128-bit block (LSB-first) into lo/hi.
-        ulong lo = 0, hi = 0;
-        int pos = 0;
-        Put(ref lo, ref hi, ref pos, 1u << 6, 7);          // mode 6 token: six zero bits then a 1
-        Put(ref lo, ref hi, ref pos, (uint)base0[0], 7);   // R0
-        Put(ref lo, ref hi, ref pos, (uint)base1[0], 7);   // R1
-        Put(ref lo, ref hi, ref pos, (uint)base0[1], 7);   // G0
-        Put(ref lo, ref hi, ref pos, (uint)base1[1], 7);   // G1
-        Put(ref lo, ref hi, ref pos, (uint)base0[2], 7);   // B0
-        Put(ref lo, ref hi, ref pos, (uint)base1[2], 7);   // B1
-        Put(ref lo, ref hi, ref pos, (uint)base0[3], 7);   // A0
-        Put(ref lo, ref hi, ref pos, (uint)base1[3], 7);   // A1
-        Put(ref lo, ref hi, ref pos, (uint)p0, 1);         // P0
-        Put(ref lo, ref hi, ref pos, (uint)p1, 1);         // P1
-        Put(ref lo, ref hi, ref pos, (uint)indices[0], 3); // anchor index (3 bits)
-        for (int i = 1; i < 16; i++)
-            Put(ref lo, ref hi, ref pos, (uint)indices[i], 4);
-
-        for (int i = 0; i < 8; i++) dst[offset + i] = (byte)(lo >> (i * 8));
-        for (int i = 0; i < 8; i++) dst[offset + 8 + i] = (byte)(hi >> (i * 8));
-    }
-
-    // Chooses the p-bit and 7-bit bases minimising the squared error of the reconstructed endpoint.
-    private static void QuantizeEndpoint(int[] v, out int[] best, out int bestP, out int[] recon)
-    {
-        best = new int[4];
-        recon = new int[4];
-        bestP = 0;
-        long bestErr = long.MaxValue;
-        for (int p = 0; p <= 1; p++)
-        {
-            long err = 0;
-            var b = new int[4];
-            var r = new int[4];
-            for (int c = 0; c < 4; c++)
-            {
-                int q = (v[c] - p + 1) >> 1;          // round((v - p) / 2)
-                if (q < 0) q = 0; else if (q > 127) q = 127;
-                int rec = (q << 1) | p;
-                int diff = rec - v[c];
-                err += (long)diff * diff;
-                b[c] = q;
-                r[c] = rec;
-            }
-            if (err < bestErr)
-            {
-                bestErr = err;
-                bestP = p;
-                best = b;
-                recon = r;
-            }
-        }
-    }
-
-    // Returns the 4-bit index whose interpolated colour is closest to the pixel at block[po..po+4).
-    private static int BestIndex(int[] e0, int[] e1, byte[] block, int po)
-    {
-        int best = 0;
-        long bestErr = long.MaxValue;
-        for (int i = 0; i < 16; i++)
-        {
-            int w = Weights4[i];
-            long err = 0;
-            for (int c = 0; c < 4; c++)
-            {
-                int v = (e0[c] * (64 - w) + e1[c] * w + 32) >> 6;
-                int diff = v - block[po + c];
-                err += (long)diff * diff;
-            }
-            if (err < bestErr)
-            {
-                bestErr = err;
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    private static void Put(ref ulong lo, ref ulong hi, ref int pos, uint value, int count)
-    {
-        for (int i = 0; i < count; i++)
-        {
-            if (((value >> i) & 1u) != 0)
-            {
-                int bit = pos + i;
-                if (bit < 64) lo |= 1UL << bit;
-                else hi |= 1UL << (bit - 64);
-            }
-        }
-        pos += count;
-    }
-
 }

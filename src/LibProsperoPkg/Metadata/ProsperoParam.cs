@@ -1,9 +1,4 @@
-// LibProsperoPkg - A library for building and inspecting PS5 packages.
-// Copyright (C) 2026 SvenGDK
-//
-// Reader/writer model for the sce_sys/param.json application-metadata document. The document is
-// kept as a live JsonObject so every property - recognised or not - round-trips exactly, while
-// typed accessors cover the well-known keys, nested metadata blocks, and constrained value sets.
+// Reads and writes sce_sys/param.json. Unknown values stay as they are.
 
 using System;
 using System.Collections.Generic;
@@ -17,16 +12,15 @@ using System.Text.Json.Nodes;
 namespace LibProsperoPkg.Metadata;
 
 /// <summary>
-/// The <c>sce_sys/param.json</c> application-metadata document. Backed by a mutable
-/// <see cref="JsonObject"/> (<see cref="Root"/>) so arbitrary keys are preserved on load/save,
-/// with typed accessors for the recognised keys and helpers for the nested blocks.
+/// The file <c>sce_sys/param.json</c>: IDs, versions, titles and settings of an application. All values stay in the document, also
+/// unknown ones.
 /// </summary>
 public sealed class ProsperoParam
 {
-    /// <summary>The number of <c>serviceIdForSharing</c> slots a default <c>addcont</c> block carries.</summary>
+    /// <summary>The number of values in a new <c>serviceIdForSharing</c>.</summary>
     public const int ServiceIdForSharingSlots = 7;
 
-    /// <summary>The width in characters of an empty <c>serviceIdForSharing</c> slot.</summary>
+    /// <summary>The number of spaces in an empty value of <c>serviceIdForSharing</c>.</summary>
     public const int ServiceIdForSharingWidth = 19;
 
     /// <summary>Creates an empty document.</summary>
@@ -211,7 +205,7 @@ public sealed class ProsperoParam
         2 => ProsperoParamKeys.UserDefinedParam2,
         3 => ProsperoParamKeys.UserDefinedParam3,
         4 => ProsperoParamKeys.UserDefinedParam4,
-        _ => throw new ArgumentOutOfRangeException(nameof(index), index, "userDefinedParam index must be 1..4."),
+        _ => throw new ArgumentOutOfRangeException(nameof(index), index, "There are four values with the numbers 1 to 4."),
     };
 
     // ---- localizedParameters ----
@@ -230,7 +224,7 @@ public sealed class ProsperoParam
         }
     }
 
-    /// <summary>The language codes that carry a localized entry (excludes <c>defaultLanguage</c>).</summary>
+    /// <summary>The languages that have a title.</summary>
     public IReadOnlyList<string> Languages
     {
         get
@@ -342,7 +336,7 @@ public sealed class ProsperoParam
             arr = new JsonArray();
             gi[ProsperoParamKeys.PermittedIntents] = arr;
         }
-        arr.Add(new JsonObject { [ProsperoParamKeys.IntentType] = ProsperoIntentTypes.ToToken(intent) });
+        arr.Add((JsonNode)new JsonObject { [ProsperoParamKeys.IntentType] = ProsperoIntentTypes.ToToken(intent) });
     }
 
     /// <summary>Replaces the <c>gameIntent.permittedIntents</c> block with the given intents (in order).</summary>
@@ -351,7 +345,7 @@ public sealed class ProsperoParam
         ArgumentNullException.ThrowIfNull(intents);
         var arr = new JsonArray();
         foreach (ProsperoIntentType intent in intents)
-            arr.Add(new JsonObject { [ProsperoParamKeys.IntentType] = ProsperoIntentTypes.ToToken(intent) });
+            arr.Add((JsonNode)new JsonObject { [ProsperoParamKeys.IntentType] = ProsperoIntentTypes.ToToken(intent) });
         GetOrCreateObject(ProsperoParamKeys.GameIntent)[ProsperoParamKeys.PermittedIntents] = arr;
     }
 
@@ -374,11 +368,11 @@ public sealed class ProsperoParam
         ArgumentNullException.ThrowIfNull(serviceIds);
         var arr = new JsonArray();
         foreach (string id in serviceIds)
-            arr.Add(id);
+            arr.Add((JsonNode?)id);
         GetOrCreateObject(ProsperoParamKeys.AddCont)[ProsperoParamKeys.ServiceIdForSharing] = arr;
     }
 
-    /// <summary>Writes a default <c>addcont</c> block of blank sharing slots.</summary>
+    /// <summary>Writes an <c>addcont</c> with empty values.</summary>
     public void SetDefaultServiceIdForSharing() =>
         SetServiceIdForSharing(Enumerable.Repeat(new string(' ', ServiceIdForSharingWidth), ServiceIdForSharingSlots));
 
@@ -417,11 +411,9 @@ public sealed class ProsperoParam
 
     // ---- Serialization ----
 
-    /// <summary>
-    /// Serializes the document. When <paramref name="sorted"/> is <see langword="true"/> the keys of
-    /// every object are written in ordinal order (the canonical layout); non-ASCII characters are
-    /// written literally.
-    /// </summary>
+    /// <summary>The document as text.</summary>
+    /// <param name="sorted">True to sort the names in all objects, like the publishing tools.</param>
+    /// <param name="indented">True for one value per line.</param>
     public string ToJson(bool sorted = true, bool indented = true)
     {
         JsonNode node = sorted ? SortedClone(Root)! : Root;
@@ -444,14 +436,20 @@ public sealed class ProsperoParam
     public ProsperoParam Clone() => new((JsonObject)Root.DeepClone());
 
     /// <summary>Parses a document from JSON text.</summary>
-    /// <exception cref="InvalidDataException">The root is not a JSON object.</exception>
+    /// <exception cref="InvalidDataException">The text is no JSON, or the root is not a JSON object.</exception>
     public static ProsperoParam Parse(string json)
     {
         ArgumentException.ThrowIfNullOrEmpty(json);
-        JsonNode? node = JsonNode.Parse(json);
-        return node is JsonObject obj
-            ? new ProsperoParam(obj)
-            : throw new InvalidDataException("param.json root is not a JSON object.");
+        try
+        {
+            return JsonNode.Parse(json) is JsonObject obj
+                ? new ProsperoParam(obj)
+                : throw new InvalidDataException("param.json has no values.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"param.json is damaged. {ex.Message}", ex);
+        }
     }
 
     /// <summary>Reads and parses a <c>param.json</c> file.</summary>
@@ -461,11 +459,7 @@ public sealed class ProsperoParam
         return Parse(File.ReadAllText(path));
     }
 
-    /// <summary>
-    /// Builds a minimal but valid document: the content id, title id, category type, DRM token, a
-    /// default-language title name, the zeroed attribute/user-defined integers and a zero
-    /// <c>downloadDataSize</c>.
-    /// </summary>
+    /// <summary>Makes a small document with the values that every package needs.</summary>
     public static ProsperoParam CreateDefault(
         string contentId,
         string titleId,

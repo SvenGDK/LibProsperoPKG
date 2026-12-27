@@ -1,50 +1,15 @@
-# Getting Started
+# Getting started
 
-## Prerequisites
+## Setup
 
-- **.NET 10 SDK** or newer. Verify with:
-
-  ```bash
-  dotnet --version
-  ```
-
-- A C# 14 capable toolchain (included with the .NET 10 SDK).
-
-## Project layout
-
-```
-LibProsperoPKG/
-├── README.md
-├── NOTICE
-├── docs/
-└── src/
-    └── LibProsperoPkg/
-        ├── LibProsperoPkg.csproj
-        ├── ProsperoPackageBuilder.cs   high-level entry point
-        ├── PKG/                         container build/read/write, signing, DDS, FIH, extraction
-        ├── PFS/                         inner PFS layout, AES-XTS, PFSC/data-first compression, extraction
-        ├── Content/                     UCP, fake-self, and auth-info content codecs
-        ├── License/                     per-title license (rif) read/write/create
-        ├── NpDrm/                       package content-info projection
-        ├── DiscBackup/                  split disc-backup (app_0 / app_sc) open and verify
-        ├── GP5/                         GP5 project model
-        ├── Keys/                        signing key access
-        ├── PlayGo/                      PlayGo / "about" helper file generators
-        └── Util/                        crypto, keys, and shared helpers
-```
-
-## Building the library
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download) or a newer one. Then build the library:
 
 ```bash
 cd LibProsperoPKG/src/LibProsperoPkg
 dotnet build -c Release
 ```
 
-The Release build is written under `bin/Release/net10.0/`.
-
-## Using the library from another project
-
-Point another project at either the compiled assembly or the `.csproj` directly:
+`LibProsperoPkg.dll` is in `bin/Release/net10.0`. Add it to your project, or add the project itself:
 
 ```xml
 <ItemGroup>
@@ -52,173 +17,189 @@ Point another project at either the compiled assembly or the `.csproj` directly:
 </ItemGroup>
 ```
 
-## Preparing an application folder
+## The folder of an application
 
-The builder consumes a folder that already contains the standard PS5 layout:
+| File | Needed | Notes |
+|---|---|---|
+| `eboot.bin` | Yes | The program. A plain ELF file or a readable SELF file. A shortcut with `deeplinkUri` in `param.json` needs none |
+| `sce_sys/param.json` | Yes | The library can create a small one, see below |
+| `sce_sys/icon0.png` | No | 512 x 512 pixels |
+| `sce_sys/pic0.png`, `pic1.png`, `pic2.png` | No | 3840 x 2160 pixels |
+| Everything else | No | Keeps its place in the package |
 
-- `sce_sys/` — system metadata directory (must be present). When `param.json` is missing and
-  `GenerateParamJsonIfMissing` is left `true`, a minimal one is generated from the build options.
-- The application executable (`eboot.bin`) and any data files.
+The names can have letters without accents, digits and the usual signs. Two names that differ only in upper and lower case cannot be in one
+package.
 
-## Building your first package
+## Building a package
 
 ```csharp
 using LibProsperoPkg;
 
 var options = new ProsperoBuildOptions
 {
-    Mode         = ProsperoPackageMode.Application,
-    OutputFormat = ProsperoOutputFormat.DebugImage,
-    SourceFolder = "/path/to/prepared/app",
-    OutputFolder = "/path/to/output",
-    ContentId    = "UP9000-PPSA00000_00-PROSPERO00000000",
-    TitleId      = "PPSA00000",
-    Title        = "My PS5 Application",
-    Version      = "01.00",
+    SourceFolder = "/games/MyApp",
+    OutputFolder = "/packages",
 };
-
-var result = ProsperoPackageBuilder.Build(options, Console.WriteLine);
+ProsperoBuildResult result = ProsperoPackageBuilder.Build(options, Console.WriteLine);
 Console.WriteLine(result.OutputPath);
 ```
 
-## Fake-signing modules and application type
+The library signs all programs on their way into the package. The files in the folder stay as they are. `result.Warnings` names everything
+that you should know, for example an encrypted program that cannot start.
 
-To pack raw ELF modules that are not yet SELF, set `FakeSignSelfModules`. The builder converts
-`eboot.bin` and any `*.elf` / `*.prx` / `*.sprx` in the source folder to fake-self before layout
-and restores the original files afterward. Modules that are already SELF are skipped.
-
-`ApplicationType` selects the `applicationDrmType` written to a generated `param.json`:
-
-| `ProsperoApplicationType` | `applicationDrmType` |
+| Option | Meaning |
 |---|---|
-| `PaidStandaloneFullApp` | `standard` |
-| `UpgradableApp` | `standard` |
-| `FreemiumApp` | `freemium` |
-| `DemoApp` | `free` |
-| `NotSpecified` | `free` |
+| `Mode` | `Application`, `Homebrew`, `AdditionalContentData` or `AdditionalContentNoData` |
+| `OutputFolder` | The folder for the package. Its name comes from the content ID and the version |
+| `OutputPath` | The complete path of the package, instead of `OutputFolder` |
+| `ContentId`, `Version` | Empty for the ones in `param.json` |
+| `Passcode` | 32 characters. It encrypts the network files and the license. 32 zeros are usual |
+| `Compress` | `false` builds faster and gives a larger package |
+| `EntitlementKey` | The key of an add-on, when its game asks for one |
+| `Title`, `TitleId`, `ApplicationType` | Only for a new `param.json` |
+
+### Without param.json
 
 ```csharp
 var options = new ProsperoBuildOptions
 {
-    Mode                = ProsperoPackageMode.Application,
-    OutputFormat        = ProsperoOutputFormat.DebugImage,
-    SourceFolder        = "/path/to/prepared/app",
-    OutputFolder        = "/path/to/output",
-    ContentId           = "UP9000-PPSA00000_00-PROSPERO00000000",
-    TitleId             = "PPSA00000",
-    Title               = "My PS5 Application",
-    Version             = "01.00",
-    ApplicationType     = ProsperoApplicationType.FreemiumApp,
-    FakeSignSelfModules = true,
-};
-```
-
-## DRM/license-free debug package
-
-Set `LicenseFree` to build a single package that is DRM-free, license-free, fake-signed, and
-runnable on a debug-enabled console. The flag fake-signs raw ELF modules (the same conversion as
-`FakeSignSelfModules`) and constructs a debug grant whose mount key is recomputed from the content
-id and passcode, so no rif or license file is written. The output stays a debug finalized image.
-`param.json` `applicationDrmType` is descriptive metadata read by the installer, not a boot gate; a
-generated `param.json` already carries the derived value and is not rewritten.
-
-```csharp
-var options = new ProsperoBuildOptions
-{
-    Mode         = ProsperoPackageMode.Application,
-    OutputFormat = ProsperoOutputFormat.DebugImage,
-    SourceFolder = "/path/to/prepared/app",
-    OutputFolder = "/path/to/output",
-    ContentId    = "UP9000-PPSA00000_00-PROSPERO00000000",
-    TitleId      = "PPSA00000",
-    Title        = "My PS5 Application",
+    SourceFolder = "/games/MyApp",
+    OutputFolder = "/packages",
+    ContentId    = "UP9000-PPSA99099_00-PROSPERO00000000",
+    Title        = "My App",
     Version      = "01.00",
-    LicenseFree  = true,
 };
-
-ProsperoBuildResult result = ProsperoPackageBuilder.Build(options);
-// result.LicenseFree == true
-// result.DebugLicense holds the content id + passcode grant (RequiresRif == false)
 ```
 
-The source tree is unchanged after the build: the fake-sign step restores the original bytes when
-the build finishes or throws.
+The package gets a small `param.json` with these values. The source folder does not get one.
 
-Read an existing package's header and entries:
+### Progress and stopping
+
+```csharp
+using var stop = new CancellationTokenSource();
+var progress = new Progress<double>(part => Console.Write($"\r{part:P0}"));
+ProsperoPackageBuilder.Build(options, logger: null, progress, stop.Token);
+```
+
+A build that was stopped leaves nothing behind.
+
+## Building from a GP5 project
+
+```csharp
+var options = ProsperoBuildOptions.FromProject("/projects/MyApp.gp5");
+options.OutputFolder = "/packages";
+ProsperoPackageBuilder.Build(options);
+```
+
+The passcode, the kind of the package and the key of an add-on come from the project. All files are in one chunk, also when the project has
+several.
+
+A new project for a folder:
+
+```csharp
+using LibProsperoPkg.GP5;
+
+Gp5Project project = Gp5Creator.FromFolder("/games/MyApp");
+Gp5Project.WriteTo(project, "/projects/MyApp.gp5");
+```
+
+## Converting a dump
+
+Many dumps have their programs twice: encrypted at their place, and readable in the folder `decrypted`. The converter takes the readable ones.
+
+```csharp
+var result = ProsperoBackupConverter.Convert(new ProsperoBackupConversionOptions
+{
+    BackupFolder = "/dumps/PPSA00000-app0",
+    OutputFolder = "/packages",
+});
+Console.WriteLine($"{result.SubstitutedModules.Count} programs were replaced.");
+foreach (string program in result.UnresolvedModules)
+    Console.WriteLine($"{program} is encrypted and has no readable copy.");
+```
+
+Programs that are fake-signed already keep their code, because it can have patches. The dump itself is only read.
+
+## Extracting a package
 
 ```csharp
 using LibProsperoPkg.PKG;
 
-ProsperoPkg pkg = ProsperoPkgReader.Read("/path/to/package.pkg");
-Console.WriteLine($"{pkg.Type} {pkg.Header?.ContentId}");
-```
-
-Check a package against the structural acceptance gate the console mount path enforces:
-
-```csharp
-ProsperoAcceptanceReport report = ProsperoPkgValidator.Validate("/path/to/package.pkg");
-Console.WriteLine(report.Accepted);
-```
-
-Extract the application filesystem from a finalized debug/keyed image. `Inspect` first reports
-whether a supplied key is required, without needing one:
-
-```csharp
-ProsperoPackageExtractionInfo info = ProsperoPackageExtractor.Inspect("/path/to/package.pkg");
+ProsperoPackageExtractionInfo info = ProsperoPackageExtractor.Inspect("/packages/MyApp.pkg");
 if (!info.RequiresSuppliedKey)
 {
-    ProsperoPackageManifest manifest = ProsperoPackageExtractor.Extract(
-        "/path/to/package.pkg", "/path/to/output", new string('0', 32));
-    Console.WriteLine(manifest.ExtractedFileCount);
+    ProsperoPackageManifest manifest = ProsperoPackageExtractor.Extract("/packages/MyApp.pkg", "/extracted", new string('0', 32));
+    Console.WriteLine($"{manifest.ExtractedFileCount} files");
 }
 ```
 
-A finalized retail image (signed byte `0x80`) reports `RequiresSuppliedKey = true`; its image key
-is not derivable from public inputs, so extraction needs a supplied 32-byte key through
-`ProsperoExtractionKey.FromEkpfs`.
+| Package | What you need |
+|---|---|
+| Fake-signed | Nothing. The passcode is only for the network files and the license |
+| Of the publishing tools | The passcode |
+| Of the store | The image key of its license. It is not in the package, and nobody can calculate it. `ProsperoExtractionKey.FromEkpfs` takes it |
 
-## Opening a disc-backup
+## Reading a package
 
-A split disc backup is a set of `app_0` / `app_sc` pieces described by an `app.json` manifest. Open
-the directory, verify integrity, and read the reassembled package:
+`ProsperoPkgReader` reads the headers, also of packages from the store:
+
+```csharp
+ProsperoPkg package = ProsperoPkgReader.Read("/packages/MyApp.pkg");
+Console.WriteLine($"{package.Type} {package.Header?.ContentId}, {package.Entries.Count} entries");
+```
+
+`ProsperoPackageReader` also opens the files:
+
+```csharp
+using var package = ProsperoPackageReader.Open("/packages/MyApp.pkg", ProsperoExtractionKey.FromPasscode(new string('0', 32)));
+foreach (var file in package.Files)
+    Console.WriteLine($"{file.RelativePath} {file.Size:N0}");
+using var target = File.Create("/extracted/eboot.bin");
+package.CopyTo("eboot.bin", target);
+```
+
+## Checking
+
+```csharp
+using LibProsperoPkg.Content;
+
+// Has the package the right structure?
+ProsperoAcceptanceReport report = ProsperoPkgValidator.Validate("/packages/MyApp.pkg");
+foreach (var check in report.Checks)
+    Console.WriteLine($"{check.Status}: {check.Name}. {check.Detail}");
+
+// Is the file damaged? This reads the complete package.
+Console.WriteLine(ProsperoPkgValidator.VerifyChecksums("/packages/MyApp.pkg").Accepted);
+
+// Can the programs of an application start?
+ProsperoLaunchReadinessReport ready = ProsperoLaunchReadiness.InspectAppRoot("/games/MyApp");
+foreach (string issue in ready.Issues)
+    Console.WriteLine(issue);
+
+// The same for the programs in a package.
+using ProsperoPackageReader package = ProsperoPackageReader.Open("/packages/MyApp.pkg", ProsperoExtractionKey.None);
+Console.WriteLine(ProsperoLaunchReadiness.InspectPackage(package).IsLaunchReady);
+```
+
+## Split packages and disc backups
 
 ```csharp
 using LibProsperoPkg.DiscBackup;
 
-ProsperoDiscBackup backup = ProsperoDiscBackup.Open("/path/to/backup/dir");
-Console.WriteLine(backup.VerifyPackageDigest());
-ProsperoPkg pkg = backup.ReadPackage();
+// name_0.pkg, name_1.pkg ... and name_sc.pkg
+ProsperoPkgMerger.MergeDirectory("/downloads", "/packages");
+
+// app.json, app.crc, app_0.pkg and app_sc.pkg. Every part is checked on the way.
+ProsperoDiscBackup backup = ProsperoDiscBackup.Open("/backups/disc");
+backup.ReassembleTo("/packages/disc.pkg");
 ```
 
-## Converting a decrypted backup to a debug fPKG
+## IDs
 
-A decrypted backup carries the app tree plus a `decrypted/` subfolder that mirrors every executable
-as raw ELF. `ProsperoBackupConverter` substitutes each signed executable with its decrypted
-counterpart, fake-signs the modules, and builds a debug image that mounts from the content id and
-passcode alone. No executable byte-patching and no `param.json` edit are involved.
+| Value | Form | Check |
+|---|---|---|
+| Content ID | 36 characters: `UP9000-PPSA00000_00-PROSPERO00000000` | `ProsperoPackageBuilder.IsValidContentId` |
+| Title ID | 9 characters: `PPSA00000` | `ProsperoPackageBuilder.IsValidTitleId` |
+| Passcode | 32 letters, digits, `-` and `_` | |
 
-```csharp
-var options = new ProsperoBackupConversionOptions
-{
-    BackupFolder = "/path/to/backup/PPSA00000-app0",
-    OutputFolder = "/path/to/output",
-    // ContentId and Version fall back to the backup's param.json when omitted.
-};
-
-ProsperoBackupConversionResult result = ProsperoBackupConverter.Convert(options);
-Console.WriteLine(result.OutputPath);
-Console.WriteLine($"substituted {result.SubstitutedModules.Count} modules");
-// result.DebugLicense.RequiresRif == false
-```
-
-The backup is never modified; the converter works from a staging copy. Every module in the output
-is a fake-self, the image is debug (not retail), and extraction round-trips every file.
-
-## Notes on content identifiers
-
-- **Content ID** is 36 characters: `XXYYYY-XXXXYYYYY_00-ZZZZZZZZZZZZZZZZ`.
-  Validate with `ProsperoPackageBuilder.IsValidContentId` or compose one with
-  `ProsperoPackageBuilder.ComposeContentId(publisher, titleId, label)`.
-- **Title ID** is 9 characters (for example `PPSA00000`). Validate with
-  `ProsperoPackageBuilder.IsValidTitleId`.
-- **Passcode** is exactly 32 characters and defaults to all zeroes.
+`ProsperoPackageBuilder.ComposeContentId(publisher, titleId, label)` creates a content ID.

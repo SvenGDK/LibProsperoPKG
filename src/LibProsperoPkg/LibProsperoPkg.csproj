@@ -18,7 +18,7 @@
     <AssemblyName>LibProsperoPkg</AssemblyName>
     <RootNamespace>LibProsperoPkg</RootNamespace>
     <PackageId>LibProsperoPkg</PackageId>
-    <Version>2.6.0</Version>
+    <Version>3.0.0</Version>
     <Authors>SvenGDK</Authors>
     <Product>LibProsperoPkg</Product>
     <Description>A .NET library for reading, building and inspecting PS5 packages.</Description>
@@ -33,15 +33,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Keys\Data\pkg_meta_rsa_key.pem">
-      <LogicalName>LibProsperoPkg.Keys.Data.pkg_meta_rsa_key.pem</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Keys\Data\passcode.bin">
-      <LogicalName>LibProsperoPkg.Keys.Data.passcode.bin</LogicalName>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Keys\Data\mount_image.bin">
-      <LogicalName>LibProsperoPkg.Keys.Data.mount_image.bin</LogicalName>
-    </EmbeddedResource>
+    <EmbeddedResource Include="Keys\Data\*" LogicalName="LibProsperoPkg.Keys.Data.%(Filename)%(Extension)" />
     <EmbeddedResource Include="PlayGo\Data\right.sprx">
       <LogicalName>LibProsperoPkg.PlayGo.Data.right.sprx</LogicalName>
     </EmbeddedResource>

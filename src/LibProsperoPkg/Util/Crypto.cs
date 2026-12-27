@@ -1,234 +1,124 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Shared utility primitives: crypto, binary IO and stream helpers.
-#nullable disable
+// The keys of packages and everything that is made with them.
+#nullable enable
 using System;
-using System.IO;
-using System.Linq;
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace LibProsperoPkg.Util;
 
+/// <summary>Key derivation and encryption of packages.</summary>
 public static class Crypto
 {
-    /// <summary>
-    /// Key-derivation step:
-    /// a common function to generate a final key for PFS
-    /// </summary>
+    /// <summary>Derives a key for an image from its key and the seed in its superblock.</summary>
+    /// <param name="ekpfs">The key of the image, see <see cref="ComputeKeys(string, string, uint, bool)"/>.</param>
+    /// <param name="seed">The 16 bytes in the superblock.</param>
+    /// <param name="index">1 for the encryption, 2 for signatures.</param>
     public static byte[] PfsGenCryptoKey(byte[] ekpfs, byte[] seed, uint index)
     {
-        byte[] d = new byte[4 + seed.Length];
-        Array.Copy(BitConverter.GetBytes(index), d, 4);
-        Array.Copy(seed, 0, d, 4, seed.Length);
-        using (var hmac = new HMACSHA256(ekpfs))
-        {
-            return hmac.ComputeHash(d);
-        }
+        byte[] data = new byte[sizeof(uint) + seed.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(data, index);
+        seed.CopyTo(data, sizeof(uint));
+        return HMACSHA256.HashData(ekpfs, data);
     }
 
-    /// <summary>
-    /// Generates a (tweak, data) key pair for XTS
-    /// </summary>
+    /// <summary>Derives the tweak key and the data key for the encryption of an image (AES-XTS).</summary>
+    /// <param name="ekpfs">The key of the image.</param>
+    /// <param name="seed">The 16 bytes in the superblock.</param>
+    /// <param name="newCrypt">True for the images of PS5 packages.</param>
     public static Tuple<byte[], byte[]> PfsGenEncKey(byte[] ekpfs, byte[] seed, bool newCrypt = false)
     {
-        var encKey = PfsGenCryptoKey(newCrypt ? HMACSHA256.HashData(ekpfs, seed) : ekpfs, seed, 1);
-        var dataKey = new byte[16];
-        var tweakKey = new byte[16];
-        Buffer.BlockCopy(encKey, 0, tweakKey, 0, 16);
-        Buffer.BlockCopy(encKey, 16, dataKey, 0, 16);
-        return Tuple.Create(tweakKey, dataKey);
+        byte[] key = PfsGenCryptoKey(newCrypt ? HMACSHA256.HashData(ekpfs, seed) : ekpfs, seed, 1);
+        return Tuple.Create(key[..16], key[16..]);
     }
 
-    /// <summary>
-    /// Key-derivation step:
-    /// asigning key generator based on EKPFS and PFS header seed
-    /// </summary>
+    /// <summary>Derives the key for the signatures of an image.</summary>
+    /// <inheritdoc cref="PfsGenEncKey"/>
     public static byte[] PfsGenSignKey(byte[] ekpfs, byte[] seed, bool newCrypt = false)
-    {
-        return PfsGenCryptoKey(newCrypt ? HMACSHA256.HashData(ekpfs, seed) : ekpfs, seed, 2);
-    }
+        => PfsGenCryptoKey(newCrypt ? HMACSHA256.HashData(ekpfs, seed) : ekpfs, seed, 2);
 
     /// <summary>
-    /// Creates an AES-128-CBC engine (no padding) using the modern <see cref="Aes.Create()"/>
-    /// factory in place of the obsolete <c>AesManaged</c> type.
+    /// Encrypts data with an RSA public key (exponent 65537, PKCS#1 v1.5). A part of the padding is random, so two
+    /// results are never the same.
     /// </summary>
-    private static Aes CreateCbcAes(byte[] key, byte[] iv)
-    {
-        var aes = Aes.Create();
-        aes.Mode = CipherMode.CBC;
-        aes.KeySize = 128;
-        aes.Key = key;
-        aes.IV = iv;
-        aes.Padding = PaddingMode.None;
-        aes.BlockSize = 128;
-        return aes;
-    }
-
-    /// <summary>
-    /// Encrypts <paramref name="data"/> with an RSA public key — big-endian <paramref name="modulus"/>,
-    /// public exponent 65537 — using EME-PKCS#1 v1.5 (type 2) padding. This is the PS5 CNT key-entry
-    /// wrapping: the ciphertext length equals the modulus length (384 bytes = RSA-3072). The PKCS#1 pad
-    /// is random, so successive calls are not byte-identical, but each decrypts to <paramref name="data"/>
-    /// under the corresponding private key.
-    /// </summary>
+    /// <param name="modulus">The key, big-endian. The result has the same size.</param>
+    /// <param name="data">The data.</param>
     public static byte[] RsaPkcs1EncryptKey(byte[] modulus, byte[] data)
     {
-        using var rsa = RSA.Create();
-        rsa.ImportParameters(new RSAParameters
-        {
-            Modulus = modulus,
-            Exponent = [0x01, 0x00, 0x01],
-        });
+        using RSA rsa = RSA.Create();
+        rsa.ImportParameters(new RSAParameters { Modulus = modulus, Exponent = [0x01, 0x00, 0x01] });
         return rsa.Encrypt(data, RSAEncryptionPadding.Pkcs1);
     }
 
-    public static int AesCbcCfb128Encrypt(byte[] @out, byte[] @in, int size, byte[] key, byte[] iv)
-    {
-        using var cipher = CreateCbcAes(key, iv);
-        var tmp = new byte[size];
-        using (var pt_stream = new MemoryStream(@in))
-        using (var ct_stream = new MemoryStream(tmp))
-        using (var dec = cipher.CreateEncryptor(key, iv))
-        using (var s = new CryptoStream(ct_stream, dec, CryptoStreamMode.Write))
-        {
-            pt_stream.CopyTo(s);
-        }
-        Buffer.BlockCopy(tmp, 0, @out, 0, tmp.Length);
-        return 0;
-    }
+    /// <summary>The SHA3-256 of data. It works on systems without this hash, too.</summary>
+    public static byte[] Sha3_256(byte[] data) => ProsperoSha3.Hash(data);
+
+    /// <summary>One of the seven keys of a package with SHA-256, as in PS4 packages and old PS5 packages.</summary>
+    /// <inheritdoc cref="ComputeKeys(string, string, uint, bool)"/>
+    public static byte[] ComputeKeys(string contentId, string passcode, uint index) => ComputeKeys(contentId, passcode, index, useSha3: false);
+
     /// <summary>
-    /// Computes the SHA256 hash of the given data.
+    /// One of the seven keys of a package: the hash of three parts, which are the hash of the number (big-endian), the hash of
+    /// the content ID with 48 bytes, and the passcode. The key with the number 1 is the one of the image (EKPFS).
     /// </summary>
-    public static byte[] Sha256(byte[] data) => SHA256.HashData(data);
-    public static byte[] Sha256(Stream data)
+    /// <param name="contentId">The content ID with 36 characters.</param>
+    /// <param name="passcode">The passcode with 32 characters.</param>
+    /// <param name="index">Number of the key.</param>
+    /// <param name="useSha3">True for SHA3-256, which PS5 packages use, false for SHA-256.</param>
+    /// <exception cref="ArgumentException">The content ID or the passcode has a wrong length.</exception>
+    public static byte[] ComputeKeys(string contentId, string passcode, uint index, bool useSha3)
     {
-        data.Position = 0;
-        return SHA256.HashData(data);
-    }
-    /// <summary>
-    /// Computes the SHA256 hash of the data in the stream between (start) and (start+length)
-    /// </summary>
-    public static byte[] Sha256(Stream data, long start, long length)
-    {
-        using (var s = new SubStream(data, start, length))
-        {
-            return Sha256(s);
-        }
+        if (contentId is not { Length: 36 })
+            throw new ArgumentException("The content ID must have exactly 36 characters.", nameof(contentId));
+        if (passcode is not { Length: 32 })
+            throw new ArgumentException("The passcode must have exactly 32 characters.", nameof(passcode));
+
+        Func<byte[], byte[]> hash = useSha3 ? Sha3_256 : SHA256.HashData;
+        byte[] number = new byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32BigEndian(number, index);
+        return hash([.. hash(number), .. hash(Encoding.ASCII.GetBytes(contentId.PadRight(48, '\0'))), .. Encoding.ASCII.GetBytes(passcode)]);
     }
 
     /// <summary>
-    /// Computes the SHA3-256 hash of the given data. SHA3-256 is the digest primitive used by the
-    /// PS5 PFS: outer-image EKPFS key derivation, the compressed-file 'PFSC' digests, and
-    /// the per-block hashes. Requires a runtime/platform that provides SHA-3 (verified on .NET 10).
+    /// Encrypts or decrypts an entry of the package container (AES-128-CBC). Key and start value are the hash
+    /// of the entry's row in the table of the container and one of the seven keys of the package.
     /// </summary>
-    public static byte[] Sha3_256(byte[] data)
+    /// <param name="data">The data, a multiple of 16 bytes.</param>
+    /// <param name="row">The 32 bytes of the entry in the table of the container.</param>
+    /// <param name="keyIndex">Number of the key, taken from the flags of the entry.</param>
+    /// <param name="contentId">The content ID with 36 characters.</param>
+    /// <param name="passcode">The passcode with 32 characters.</param>
+    /// <param name="encrypt">True to encrypt, false to decrypt.</param>
+    internal static byte[] CryptEntry(ReadOnlySpan<byte> data, ReadOnlySpan<byte> row, uint keyIndex, string contentId, string passcode, bool encrypt)
     {
-        if (!SHA3_256.IsSupported)
-            throw new PlatformNotSupportedException(
-                "SHA3-256 is required for PS5 PFS key derivation and digests but is not available on this platform/runtime.");
-        return SHA3_256.HashData(data);
-    }
-
-    /// <summary>Computes the SHA3-256 hash over the whole stream (used for PS5 CNT body/entry digests).</summary>
-    public static byte[] Sha3_256(Stream data)
-    {
-        if (!SHA3_256.IsSupported)
-            throw new PlatformNotSupportedException(
-                "SHA3-256 is required for PS5 PFS digests but is not available on this platform/runtime.");
-        data.Position = 0;
-        return SHA3_256.HashData(data);
+        byte[] hash = Sha3_256([.. row, .. ComputeKeys(contentId, passcode, keyIndex, useSha3: true)]);
+        using var aes = Aes.Create();
+        aes.Key = hash[16..];
+        return encrypt
+            ? aes.EncryptCbc(data, hash.AsSpan(0, 16), PaddingMode.None)
+            : aes.DecryptCbc(data, hash.AsSpan(0, 16), PaddingMode.None);
     }
 
     /// <summary>
-    /// Computes the SHA3-256 hash of the data in the stream between (start) and (start+length). This is
-    /// the PS5 CNT digest primitive (per-entry table, body-digest, sc-entry rollups).
+    /// Makes sce_sys/keystone from the passcode. The console uses it for the saved data of an application: 32 bytes with a name
+    /// and the version 3, the keyed hash of the passcode, and the keyed hash of both.
     /// </summary>
-    public static byte[] Sha3_256(Stream data, long start, long length)
-    {
-        using (var s = new SubStream(data, start, length))
-        {
-            return Sha3_256(s);
-        }
-    }
-
-
-    public static byte[] HmacSha256(byte[] key, byte[] data)
-      => HMACSHA256.HashData(key, data);
-    public static byte[] HmacSha256(byte[] key, Stream data)
-    {
-        data.Position = 0;
-        return HMACSHA256.HashData(key, data);
-    }
-    public static byte[] HmacSha256(byte[] key, Stream data, long start, long length)
-    {
-        using (var s = new SubStream(data, start, length))
-        {
-            return HmacSha256(key, s);
-        }
-    }
-
-    /// <summary>
-    /// Computes keys for the package.
-    /// The key is the result of a SHA256 hash of the concatenation of:
-    ///  - The SHA256 hash of the index (4 bytes big-endian)
-    ///  - The SHA256 hash of the Content ID (36 bytes padded to 48 with nulls)
-    ///  - The passcode
-    /// The EKPFS is Index 1. 
-    /// </summary>
-    public static byte[] ComputeKeys(string ContentId, string Passcode, uint Index)
-        => ComputeKeys(ContentId, Passcode, Index, useSha3: false);
-
-    /// <summary>
-    /// Computes keys for the package, selecting the per-generation digest primitive.
-    /// EKPFS (Index 1) = H( H(Index, 4 bytes big-endian) || H(ContentId padded to 48 with nulls) || Passcode ),
-    /// where H = SHA3-256 (useSha3: true) or SHA-256 (useSha3: false).
-    /// The SHA3 form yields the EKPFS used for the outer PFS image; combine it
-    /// with <see cref="PfsGenEncKey"/>/<see cref="PfsGenSignKey"/> using <c>newCrypt: true</c>.
-    /// </summary>
-    public static byte[] ComputeKeys(string ContentId, string Passcode, uint Index, bool useSha3)
-    {
-        if (ContentId.Length != 36)
-            throw new Exception("Content ID must be 36 characters long");
-        if (Passcode.Length != 32)
-            throw new Exception("Passcode must be 32 characters long");
-
-        Func<byte[], byte[]> h = useSha3 ? Sha3_256 : Sha256;
-        byte[] data = new byte[96];
-        Buffer.BlockCopy(h(BitConverter.GetBytes(Index).Reverse().ToArray()), 0, data, 0, 32);
-        Buffer.BlockCopy(h(Encoding.ASCII.GetBytes(ContentId.PadRight(48, '\0'))), 0, data, 32, 32);
-        Buffer.BlockCopy(Encoding.ASCII.GetBytes(Passcode), 0, data, 64, 32);
-
-        return h(data);
-    }
-
     public static byte[] CreateKeystone(string passcode)
     {
-        // Build the 0x20-byte keystone header block (the full keystone file is 0x60 bytes: header
-        // 0x00-0x1F, then the two appended HMAC blocks at 0x20 and 0x40). The header is the ASCII tag
-        // "keystone" (8 bytes), a little-endian uint16 version (3), the uint16 magic 0x0001, and zero
-        // padding out to 0x20.
-        const ushort version = 3;
-        var keystoneHeader = new byte[0x20];
-        Encoding.ASCII.GetBytes("keystone").CopyTo(keystoneHeader, 0);
-        BitConverter.GetBytes(version).CopyTo(keystoneHeader, 8);
-        keystoneHeader[10] = 0x01;
-
-        var fingerprint = HmacSha256(CryptoKeys.keystone_hmac_key_ps5, Encoding.ASCII.GetBytes(passcode));
-        var final = HmacSha256(CryptoKeys.keystone_mac_data_ps5, keystoneHeader.Concat(fingerprint).ToArray());
-        return keystoneHeader.Concat(fingerprint).Concat(final).ToArray();
+        byte[] header = [.. "keystone"u8, 3, 0, 1, .. new byte[21]];
+        byte[] fingerprint = HMACSHA256.HashData(CryptoKeys.keystone_hmac_key_ps5, Encoding.ASCII.GetBytes(passcode));
+        byte[] start = [.. header, .. fingerprint];
+        return [.. start, .. HMACSHA256.HashData(CryptoKeys.keystone_mac_data_ps5, start)];
     }
 
-    /// <summary>
-    /// XORs a with b and stores the result in a
-    /// </summary>
+    /// <summary>Combines two arrays with XOR. The first one is changed.</summary>
     public static byte[] Xor(this byte[] a, byte[] b)
     {
-        for (var i = 0; i < a.Length; i++)
-        {
+        for (int i = 0; i < a.Length; i++)
             a[i] ^= b[i];
-        }
         return a;
     }
 }

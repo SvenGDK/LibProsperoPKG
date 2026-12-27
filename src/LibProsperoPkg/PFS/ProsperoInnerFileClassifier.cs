@@ -1,56 +1,48 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Per-file policy for the inner image: whether a file is submitted to the codec, stored verbatim, or
-// cannot be packaged as it stands. The decision reads only the file's leading bytes and is taken once
-// per file; everything below it (per-payload compression, per-block store rules) holds no file-level
-// policy of its own.
+// Tells how a file is stored in the inner image. Signed programs are never packed, because the console reads their
+// blocks directly. Every other file is packed, and each of its blocks is only stored when it does not get smaller.
+// The first bytes of a file decide.
 #nullable enable
 using System;
 using System.Buffers.Binary;
 
 namespace LibProsperoPkg.PFS;
 
-/// <summary>How the inner image treats one file.</summary>
+/// <summary>How a file is stored in the inner image.</summary>
 public enum ProsperoInnerFilePolicy
 {
-    /// <summary>Submitted to the codec; each block then decides for itself whether to stay compressed.</summary>
+    /// <summary>The file is packed. A block that does not get smaller is stored as it is.</summary>
     Compress,
 
-    /// <summary>Stored verbatim: every block of the file is a stored block.</summary>
+    /// <summary>All blocks of the file are stored as they are.</summary>
     StoreVerbatim,
 
-    /// <summary>The file is an executable image that must become a signed module before it can be packaged.</summary>
+    /// <summary>The publishing tools make a signed program from such a file. When it is not signed it is packed like every other file.</summary>
     RequiresModuleConversion,
 }
 
-/// <summary>
-/// Classifies a file for the inner image. An application or additional-content volume stores only
-/// already-signed modules verbatim; an unsigned executable image has to be converted first, except for
-/// the one shape that is not an executable at all and is compressed like any other file.
-/// </summary>
+/// <summary>Tells how a file is stored in the inner image. See the file header.</summary>
 public static class ProsperoInnerFileClassifier
 {
-    /// <summary>A signed module container.</summary>
+    /// <summary>The first bytes of a signed program.</summary>
     private const uint SignedModuleMagic = 0xEEF51454;
 
-    /// <summary>A raw executable image.</summary>
+    /// <summary>The first bytes of an ELF file.</summary>
     private const uint ExecutableImageMagic = 0x464C457F;
 
-    /// <summary>Offset of the executable image's type field.</summary>
-    private const int ImageTypeOffset = 0x10;
+    // Places of the type and of the processor in an ELF file.
+    private const int ImageTypeOffset = 0x10, ImageMachineOffset = 0x12;
 
-    /// <summary>Offset of the executable image's machine field.</summary>
-    private const int ImageMachineOffset = 0x12;
+    // An ELF file with a program for the graphics processor is data of the application.
+    private const ushort GraphicsType = 2, GraphicsMachine = 0x00E0;
 
-    /// <summary>Bytes of the file header the classifier reads at most.</summary>
+    /// <summary>The number of bytes that are needed to know a file.</summary>
     public const int HeaderLength = 0x14;
 
-    /// <summary>
-    /// Classifies a file from its leading bytes. Passing fewer than <see cref="HeaderLength"/> bytes is
-    /// allowed; a file too short to identify is compressed.
-    /// </summary>
-    /// <param name="header">The file's leading bytes.</param>
+    /// <summary>Tells how a file is stored.</summary>
+    /// <param name="header">Its first bytes, see <see cref="HeaderLength"/>. A shorter file has fewer.</param>
     public static ProsperoInnerFilePolicy Classify(ReadOnlySpan<byte> header)
     {
         if (header.Length < 4)
@@ -60,16 +52,14 @@ public static class ProsperoInnerFileClassifier
         if (magic == SignedModuleMagic)
             return ProsperoInnerFilePolicy.StoreVerbatim;
 
-        if (magic == ExecutableImageMagic && header.Length >= HeaderLength)
-        {
-            ushort imageType = BinaryPrimitives.ReadUInt16LittleEndian(header[ImageTypeOffset..]);
-            ushort machine = BinaryPrimitives.ReadUInt16LittleEndian(header[ImageMachineOffset..]);
-            // This one shape is data that merely shares the magic, and is compressed like any other file.
-            if (imageType == 2 && machine == 0x00E0)
-                return ProsperoInnerFilePolicy.Compress;
-            return ProsperoInnerFilePolicy.RequiresModuleConversion;
-        }
-
-        return ProsperoInnerFilePolicy.Compress;
+        return magic == ExecutableImageMagic && header.Length >= HeaderLength && !IsGraphicsProgram(header)
+            ? ProsperoInnerFilePolicy.RequiresModuleConversion : ProsperoInnerFilePolicy.Compress;
     }
+
+    /// <summary>True for an ELF file with a program for the graphics processor. It is never signed.</summary>
+    /// <param name="header">Its first bytes.</param>
+    internal static bool IsGraphicsProgram(ReadOnlySpan<byte> header)
+        => header.Length >= HeaderLength && BinaryPrimitives.ReadUInt32LittleEndian(header) == ExecutableImageMagic
+            && BinaryPrimitives.ReadUInt16LittleEndian(header[ImageTypeOffset..]) == GraphicsType
+            && BinaryPrimitives.ReadUInt16LittleEndian(header[ImageMachineOffset..]) == GraphicsMachine;
 }

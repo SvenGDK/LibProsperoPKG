@@ -1,25 +1,25 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PFS image structures, builder and reader primitives.
+// The settings of ProsperoPfsBuilder.
 #nullable disable
 
 namespace LibProsperoPkg.PFS;
 
-/// <summary>
-/// A data structure representing everything configurable in a PFS image.
-/// Gets fed to a PfsBuilder.
-/// </summary>
+/// <summary>What <see cref="ProsperoPfsBuilder"/> puts into a plain image.</summary>
 public class ProsperoPfsProperties
 {
+    /// <summary>The files.</summary>
     public ProsperoFsDir root;
+
+    /// <summary>The time of all files, in seconds since 1970.</summary>
     public long FileTime;
-    public uint BlockSize;
+
+    /// <summary>The size of a block.</summary>
+    public uint BlockSize = 0x10000;
+
+    /// <summary>The image has at least so many blocks.</summary>
     public uint MinBlocks = 0;
-    public bool Encrypt;
-    public bool Sign;
-    public byte[] EKPFS;
-    public byte[] Seed;
 
     /// <summary>
     /// PFS superblock version stamped into the image header

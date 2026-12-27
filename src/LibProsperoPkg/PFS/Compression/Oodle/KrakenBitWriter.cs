@@ -1,102 +1,89 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// ---------------------------------------------------------------------------------------------------
-// Kraken (newLZ) bit writer — the inverse of the decoder's bit reader.
-//
-// The bit-level layout it produces is the Kraken format. Portions carry a GPLv3 attribution; see
-// NOTICE. LibProsperoPkg is licensed under the GNU GPLv3 (section 13 permits combining GPLv3 code).
-//
-// Bits are packed MSB-first to mirror the reader's 24-bit refill window. A "forward" stream's bytes go
-// at the start of the bit region in order; a "backward" stream's bytes are written in reverse order onto the region's
-// tail (region = forwardBytes ++ reverse(backwardBytes)) so the two readers meet at the same byte.
-// ---------------------------------------------------------------------------------------------------
+// Writes the bit parts of a packed half. The first bit goes to the top of the first byte, which is the
+// order KrakenDecoder expects.
 #nullable enable
+using System;
 using System.Collections.Generic;
 using System.Numerics;
 
 namespace LibProsperoPkg.PFS.Compression.Oodle;
 
-/// <summary>Accumulates bits MSB-first into bytes; one instance per bitstream direction.</summary>
+/// <summary>Collects bits into bytes, the top bit first.</summary>
 internal sealed class KrakenBitWriter
 {
-    private readonly List<byte> _bytes = new();
-    private uint _cur;
-    private int _curBits;
+    private readonly List<byte> _bytes = [];
+    private ulong _bits;
+    private int _count;
 
-    /// <summary>Number of whole bytes produced once the trailing partial byte is flushed.</summary>
-    public int ByteLength => _bytes.Count + (_curBits > 0 ? 1 : 0);
-
-    /// <summary>Writes the low <paramref name="n"/> bits of <paramref name="value"/>, MSB-first.</summary>
-    public void WriteBits(uint value, int n)
+    /// <summary>Writes the low <paramref name="count"/> bits of a value, at most 32.</summary>
+    public void Write(int value, int count)
     {
-        for (int i = n - 1; i >= 0; i--)
-            WriteBit((value >> i) & 1);
-    }
-
-    /// <summary>Writes <paramref name="count"/> zero bits.</summary>
-    public void WriteZeros(int count)
-    {
-        for (int i = 0; i < count; i++)
-            WriteBit(0);
-    }
-
-    private void WriteBit(uint bit)
-    {
-        _cur = (_cur << 1) | (bit & 1);
-        _curBits++;
-        if (_curBits == 8)
+        _bits = (_bits << count) | (uint)value;
+        _count += count;
+        while (_count >= 8)
         {
-            _bytes.Add((byte)_cur);
-            _cur = 0;
-            _curBits = 0;
+            _count -= 8;
+            _bytes.Add((byte)(_bits >> _count));
         }
-    }
-
-    /// <summary>Writes the Elias-gamma length-stream-size prefix for <paramref name="size"/> (>= 0).</summary>
-    public void WriteLenStreamSizePrefix(int size)
-    {
-        uint field = (uint)size + 1;
-        int fieldBits = 32 - BitOperations.LeadingZeroCount(field);
-        WriteZeros(fieldBits - 1);
-        WriteBits(field, fieldBits);
-    }
-
-    /// <summary>Writes a Kraken length code for <paramref name="value"/> (the u32 length-stream value).</summary>
-    public void WriteLength(uint value)
-    {
-        uint field = value + 64;
-        int fieldBits = 32 - BitOperations.LeadingZeroCount(field);
-        WriteZeros(fieldBits - 7);
-        WriteBits(field, fieldBits);
     }
 
     /// <summary>
-    /// Encodes distance <paramref name="distance"/> (>= 8): returns the packed-offset command byte and
-    /// writes the associated extra bits. Only the &lt; 0xF0 bucket (window &lt;= 256 KiB) is produced.
+    /// Writes a number of at least 1. The zeros in front of it tell how many bits it has.
     /// </summary>
-    public byte WriteDistance(int distance)
+    /// <param name="value">The number.</param>
+    /// <param name="saved">How many bits of the longest form are left out. Numbers have a smallest length then.</param>
+    public void WriteNumber(int value, int saved = 1) => Write(value, BitsOfNumber(value, saved));
+
+    /// <summary>Number of bits that <see cref="WriteNumber"/> needs.</summary>
+    public static int BitsOfNumber(int value, int saved = 1) => 2 * (BitOperations.Log2((uint)value) + 1) - saved;
+
+    /// <summary>All bytes. The last one is filled up with zeros.</summary>
+    public byte[] ToArray()
     {
-        uint t = (uint)distance + 248;
-        int top = 31 - BitOperations.LeadingZeroCount(t); // floor(log2(t))
-        int vhi = top - 8;
-        uint rem = t - (1u << (vhi + 8));
-        uint vlo = rem & 0xF;
-        uint e = rem >> 4;
-        int n = vhi + 4;
-        WriteBits(e, n);
-        return (byte)((vhi << 4) | (int)vlo);
+        if (_count > 0)
+            Write(0, 8 - _count);
+        return [.. _bytes];
+    }
+}
+
+/// <summary>
+/// The size of a part that is read from both ends: entries with an even number from the front, the others
+/// from the back.
+/// </summary>
+internal struct KrakenTwoWayBits
+{
+    private int _entries, _front, _back;
+
+    /// <summary>Adds an entry with this many bits.</summary>
+    public void Add(int bits)
+    {
+        if ((_entries++ & 1) == 0)
+            _front += bits;
+        else
+            _back += bits;
     }
 
-    /// <summary>Flushes any partial byte (zero-padded) and returns the produced bytes in write order.</summary>
-    public byte[] ToBytes()
+    /// <summary>Size of the part.</summary>
+    public readonly int Bytes => ((_front + 7) >> 3) + ((_back + 7) >> 3);
+}
+
+/// <summary>Writes a part that is read from both ends, see <see cref="KrakenTwoWayBits"/>.</summary>
+internal sealed class KrakenTwoWayWriter
+{
+    private readonly KrakenBitWriter _front = new(), _back = new();
+    private int _entries;
+
+    /// <summary>The writer for the next entry.</summary>
+    public KrakenBitWriter Next() => (_entries++ & 1) == 0 ? _front : _back;
+
+    /// <summary>Copies the part into <paramref name="target"/>, which has the size of the part.</summary>
+    public void CopyTo(Span<byte> target)
     {
-        if (_curBits > 0)
-        {
-            _bytes.Add((byte)(_cur << (8 - _curBits)));
-            _cur = 0;
-            _curBits = 0;
-        }
-        return _bytes.ToArray();
+        byte[] back = _back.ToArray();
+        Array.Reverse(back);
+        back.CopyTo(target[^back.Length..]);
+        _front.ToArray().CopyTo(target);
     }
 }

@@ -1,43 +1,27 @@
-# LibProsperoPkg Documentation
+# Documentation of LibProsperoPkg
 
-This folder contains the technical documentation for **LibProsperoPkg**, a
-.NET 10 / C# 14 library for building and inspecting PS5 packages.
-
-## Contents
-
-| Document | Description |
+| Page | Content |
 |---|---|
-| [getting-started.md](getting-started.md) | Install the SDK, build the library, and produce your first package. |
-| [api-overview.md](api-overview.md) | The public API, organized by namespace, with usage notes. |
-| [implementation-status.md](implementation-status.md) | A precise breakdown of what is implemented and what is still missing. |
-| [ps5-pkg-format.md](ps5-pkg-format.md) | A technical write-up of the PS5 package format and the end-to-end creation process. |
+| [Getting started](getting-started.md) | Setup, building, converting, reading and extracting |
+| [API overview](api-overview.md) | All classes by namespace, and the functions for C |
+| [Functions and limits](implementation-status.md) | What each part does, and what is not possible |
+| [Package format](ps5-pkg-format.md) | How a PS5 package is built, with all offsets |
+| [Changes in 3.0.0](changes-in-3.0.0.md) | What is new, and what to change in programs for older versions |
 
-## At a glance
-
-LibProsperoPkg turns a prepared PS5 application folder into a complete, installable package
-in-process. The pipeline is:
+## How a package is built
 
 ```
-prepared folder (sce_sys/ + eboot + data)
-        │
-        ▼  optional fake-sign of raw ELF modules (FakeSignSelfModules / LicenseFree)
-        │
-        ▼  inner PFS layout (ProsperoPfsLayout)
-   plaintext inner PFS image
-        │
-        ▼  data-first inner image (raw-concatenated per-file payloads + naps_pkg_layout.dat)
-        │
-        ▼  outer PFS + metadata (ProsperoPkgBuilder)
-   \x7FCNT metadata container
-        │
-        ▼  finalize + install-metadata archive (ProsperoFihBuilder)
-   \x7FFIH debug image  ──►  installable on a debug-mode console
+folder, GP5 project or list of files
+        |
+        v   sign all programs
+        |
+        v   sort the files: container (param.json, pictures, trophies) or image (everything else)
+        |
+        v   arrange, pack and write the image, block by block
+        |
+        v   first block, container with all hashes and its signature, installation data
+        |
+        v   open the finished package again and compare its files
+        |
+fake-signed package
 ```
-
-The library also has a read side. `ProsperoPackageExtractor` inspects and unpacks debug packages,
-`ProsperoDiscBackup` reassembles split `app_0` / `app_sc` backups from an `app.json` manifest, and
-the `License` and `NpDrm` namespaces read `rif` licences and package content-info.
-`ProsperoBackupConverter` closes the loop from the read side back to the build side: it turns a
-decrypted backup into a debug fPKG by substituting each executable with its decrypted ELF and
-fake-signing it. See [api-overview.md](api-overview.md) for the full surface and
-[ps5-pkg-format.md](ps5-pkg-format.md) §9–§11 for the RIF, disc-backup and extraction formats.

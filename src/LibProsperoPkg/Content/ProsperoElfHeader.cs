@@ -153,6 +153,10 @@ public sealed class ProsperoElfHeader
     private const byte EiVersion = 0x06;
     private const byte EiOsAbi = 0x07;
     private const byte EiAbiVersion = 0x08;
+
+    /// <summary>The ABI version of programs for the PS5. Some of them have 3.</summary>
+    private const byte ConsoleAbiVersion = 2;
+
     private const int OffType = 0x10;
     private const int OffMachine = 0x12;
     private const int OffVersion = 0x14;
@@ -260,11 +264,11 @@ public sealed class ProsperoElfHeader
     public static ProsperoElfHeader Read(ReadOnlySpan<byte> data)
     {
         if (!IsElf(data))
-            throw new InvalidDataException("Buffer does not begin with an ELF header.");
+            throw new InvalidDataException("This is not an ELF file.");
         if (data[EiClass] != (byte)ElfClass.Elf64)
-            throw new InvalidDataException("Only 64-bit ELF files are supported.");
+            throw new InvalidDataException("This ELF file is not for the PS5. Its programs have 64 bits.");
         if (data[EiData] != (byte)ElfData.LittleEndian)
-            throw new InvalidDataException("Only little-endian ELF files are supported.");
+            throw new InvalidDataException("This ELF file is not for the PS5. Its programs are little-endian.");
 
         return new ProsperoElfHeader
         {
@@ -298,7 +302,7 @@ public sealed class ProsperoElfHeader
         using FileStream fs = File.OpenRead(path);
         int read = fs.ReadAtLeast(head, HeaderSize, throwOnEndOfStream: false);
         if (read < HeaderSize)
-            throw new InvalidDataException("File is smaller than an ELF header.");
+            throw new InvalidDataException("The file is too small for an ELF file.");
         return Read(head);
     }
 
@@ -339,20 +343,22 @@ public sealed class ProsperoElfHeader
     }
 
     /// <summary>
-    /// Normalizes an ELF header for the module loader without changing segment content: sets the
-    /// machine to x86-64 and, when the current OS/ABI is System V or GNU, sets it to FreeBSD. A type
-    /// that is already executable or dynamic (standard or module-specific) is kept; a
-    /// <see cref="ElfType.None"/> type is set to <see cref="ElfType.Executable"/>. Returns the
-    /// fields that changed.
+    /// Corrects an ELF header for a console: a header without a machine gets x86-64, an OS/ABI of System V or GNU
+    /// becomes FreeBSD, an ABI version below 2 becomes 2, and the type <see cref="ElfType.None"/> becomes
+    /// <see cref="ElfType.Executable"/>. Other values are kept. A console with kstuff treats a program
+    /// with an ABI version below 2 as one for the PS4.
     /// </summary>
     /// <param name="elf">A buffer beginning with a 64-bit ELF header; modified in place.</param>
     /// <returns>A summary of which fields were changed.</returns>
+    /// <exception cref="ArgumentException">The program was made for another processor.</exception>
     public static ElfNormalizeResult NormalizeForModule(byte[] elf)
     {
         Require64BitElf(elf);
         var before = Read(elf);
 
-        bool machineChanged = before.Machine != ElfMachine.X86_64;
+        if (before.Machine is not (ElfMachine.X86_64 or ElfMachine.None))
+            throw new ArgumentException($"The program is for another processor (machine 0x{before.Machine:X4}). A console needs x86-64.", nameof(elf));
+        bool machineChanged = before.Machine == ElfMachine.None;
         if (machineChanged)
             SetMachine(elf, ElfMachine.X86_64);
 
@@ -360,11 +366,15 @@ public sealed class ProsperoElfHeader
         if (osAbiChanged)
             SetOsAbi(elf, ElfOsAbi.FreeBsd);
 
+        bool abiVersionChanged = before.AbiVersion < ConsoleAbiVersion;
+        if (abiVersionChanged)
+            SetAbiVersion(elf, ConsoleAbiVersion);
+
         bool typeChanged = before.Type == ElfType.None;
         if (typeChanged)
             SetType(elf, ElfType.Executable);
 
-        return new ElfNormalizeResult(machineChanged, osAbiChanged, typeChanged);
+        return new ElfNormalizeResult(machineChanged, osAbiChanged, typeChanged, abiVersionChanged);
     }
 
     /// <summary>Returns a one-line description of the header for logging and inspection.</summary>
@@ -376,11 +386,11 @@ public sealed class ProsperoElfHeader
     {
         ArgumentNullException.ThrowIfNull(elf);
         if (!IsElf(elf))
-            throw new ArgumentException("Buffer does not begin with an ELF header.", nameof(elf));
+            throw new ArgumentException("This is not an ELF file.", nameof(elf));
         if (elf[EiClass] != (byte)ElfClass.Elf64)
-            throw new ArgumentException("Only 64-bit ELF files are supported.", nameof(elf));
+            throw new ArgumentException("This ELF file is not for the PS5. Its programs have 64 bits.", nameof(elf));
         if (elf[EiData] != (byte)ElfData.LittleEndian)
-            throw new ArgumentException("Only little-endian ELF files are supported.", nameof(elf));
+            throw new ArgumentException("This ELF file is not for the PS5. Its programs are little-endian.", nameof(elf));
     }
 }
 
@@ -388,8 +398,9 @@ public sealed class ProsperoElfHeader
 /// <param name="MachineChanged">Whether the machine field was set to x86-64.</param>
 /// <param name="OsAbiChanged">Whether the OS/ABI byte was set to FreeBSD.</param>
 /// <param name="TypeChanged">Whether the type field was set to executable.</param>
-public readonly record struct ElfNormalizeResult(bool MachineChanged, bool OsAbiChanged, bool TypeChanged)
+/// <param name="AbiVersionChanged">Whether the ABI version was set to 2.</param>
+public readonly record struct ElfNormalizeResult(bool MachineChanged, bool OsAbiChanged, bool TypeChanged, bool AbiVersionChanged)
 {
     /// <summary>Whether any field changed.</summary>
-    public bool Changed => MachineChanged || OsAbiChanged || TypeChanged;
+    public bool Changed => MachineChanged || OsAbiChanged || TypeChanged || AbiVersionChanged;
 }

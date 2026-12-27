@@ -1,7 +1,7 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PFS image structures, builder and reader primitives.
+// The structures of an image: superblock, nodes and the entries of folders.
 #nullable disable
 using LibProsperoPkg.Util;
 using System;
@@ -120,7 +120,7 @@ public class ProsperoPfsHeader
         hdr.InodeBlockSig = ProsperoDinodeS64.ReadFromStream(s);
         if (hdr.Version != VersionPs5 || hdr.Magic != 20130315)
         {
-            throw new InvalidDataException($"Invalid PFS superblock version ({hdr.Version}) or magic ({hdr.Magic})");
+            throw new InvalidDataException("This is not a PFS image.");
         }
         s.Position = start + 0x370;
         hdr.Seed = s.ReadBytes(16);

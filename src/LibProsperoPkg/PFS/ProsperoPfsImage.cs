@@ -1,120 +1,108 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PS5 PFS image AES-XTS encryption + decryption: a plaintext PFS
-// image is turned into an encrypted one (and back) by XTS-encrypting every filesystem sector
-// after the plaintext header block, deriving the (tweak, data) key pair from the EKPFS + the
-// header seed.
-//
-// The inner-PFS image crypto scheme is AES-XTS-128 over 0x1000-byte
-// sectors, key = PfsGenEncKey(EKPFS, seed) and the header block (block 0) left plaintext so the
-// kernel can read the superblock's seed/mode. The transform and key derivation are reused from
-// Util.Crypto.PfsGenEncKey + XtsBlockTransform, so this stays a single,
-// round-trip-validated code path — the same way ProsperoPfsc reuses the
-// internal PFSC encoder for compression.
+// Encrypts and decrypts a PFS image that starts with its superblock. Every 4 KiB behind the first block are a sector
+// of AES-XTS with its own number. The two keys come from the EKPFS (content id and passcode) and the 16 bytes of the
+// seed in the superblock. The first block itself is not encrypted, because the seed and the marks have to be readable.
+
 #nullable enable
 using LibProsperoPkg.Util;
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Security.Cryptography;
 
 namespace LibProsperoPkg.PFS;
 
-/// <summary>The PFS superblock fields relevant to image encryption.</summary>
+/// <summary>The fields of the superblock that belong to the encryption.</summary>
 public sealed class ProsperoPfsImageInfo
 {
-    /// <summary>Superblock version (2 = PS5).</summary>
+    /// <summary>The version. The PS5 uses 2.</summary>
     public required long Version { get; init; }
 
-    /// <summary>The raw PFS mode flag word from the superblock.</summary>
+    /// <summary>The marks of the image.</summary>
     public required ushort Mode { get; init; }
 
-    /// <summary>Filesystem block size in bytes (typically 0x10000).</summary>
+    /// <summary>The size of a block.</summary>
     public required uint BlockSize { get; init; }
 
-    /// <summary>The 16-byte header crypto seed (all-zero when the image carries none).</summary>
+    /// <summary>The seed for the keys. It has only zeros when the image was never encrypted.</summary>
     public required byte[] Seed { get; init; }
 
-    /// <summary>True when the superblock declares the image AES-XTS encrypted.</summary>
+    /// <summary>True when the image is encrypted.</summary>
     public bool Encrypted => (Mode & ProsperoPfsImage.EncryptedModeFlag) != 0;
 
-    /// <summary>True when the superblock declares the image HMAC signed.</summary>
+    /// <summary>True when the image has signatures.</summary>
     public bool Signed => (Mode & ProsperoPfsImage.SignedModeFlag) != 0;
 }
 
-/// <summary>Options controlling a PFS image encrypt/decrypt operation.</summary>
+/// <summary>The settings for the encryption.</summary>
 public sealed class ProsperoPfsImageOptions
 {
-    /// <summary>
-    /// The 32-byte EKPFS. When <c>null</c> the all-zero EKPFS is used — the standard
-    /// package key that pairs with the all-zero passcode.
-    /// </summary>
+    /// <summary>The key of the image with 32 bytes. Without a value it has only zeros.</summary>
     public byte[]? Ekpfs { get; set; }
 
     /// <summary>
-    /// The 16-byte header seed. When <c>null</c> the seed already present in the image
-    /// header is used (encrypt of an already-prepared image); if the header has no seed a
-    /// fresh cryptographically-random one is generated and written into the header.
+    /// The seed with 16 bytes. Without a value the image keeps the one in its superblock. When there is none, the image gets random
+    /// bytes.
     /// </summary>
     public byte[]? Seed { get; set; }
 
     /// <summary>
-    /// When true, derive the encryption key from <c>HMAC(EKPFS, seed)</c> first (the
-    /// <c>new_crypt</c> path / the <c>newCrypt</c> scheme). Defaults to the classic path.
+    /// How the keys are made from the EKPFS and the seed: <see langword="true"/> is the way of PS5 packages, and
+    /// <see langword="false"/> the older one of PS4 packages. Without a value new images get the way of the PS5,
+    /// and an encrypted image is read with the one that fits.
     /// </summary>
-    public bool NewCrypt { get; set; }
+    public bool? NewCrypt { get; set; }
 }
 
-/// <summary>The outcome of an encrypt/decrypt operation.</summary>
+/// <summary>What <see cref="ProsperoPfsImage"/> did.</summary>
 public sealed class ProsperoPfsImageResult
 {
-    /// <summary>The path the image was written to.</summary>
+    /// <summary>The path of the image.</summary>
     public required string OutputPath { get; init; }
 
-    /// <summary>Total image size in bytes.</summary>
+    /// <summary>The size of the image.</summary>
     public required long ImageSize { get; init; }
 
-    /// <summary>Block size used (bytes).</summary>
+    /// <summary>The size of a block.</summary>
     public required uint BlockSize { get; init; }
 
-    /// <summary>Number of XTS sectors transformed.</summary>
+    /// <summary>The number of changed sectors.</summary>
     public required long SectorsTransformed { get; init; }
 
-    /// <summary>The 16-byte seed the keys were derived from.</summary>
+    /// <summary>The seed for the keys.</summary>
     public required byte[] Seed { get; init; }
 }
 
-/// <summary>
-/// PFS image AES-XTS encryptor/decryptor for PS5. See the file header for the scheme.
-/// </summary>
+/// <summary>Encrypts and decrypts images. See the file header.</summary>
 public static class ProsperoPfsImage
 {
-    /// <summary>AES-XTS sector size used by the PFS image crypto.</summary>
+    /// <summary>The size of an encrypted sector.</summary>
     public const int XtsSectorSize = 0x1000;
 
-    /// <summary>The PFS mode bit that marks an image AES-XTS encrypted.</summary>
+    /// <summary>The mark of an encrypted image.</summary>
     public const ushort EncryptedModeFlag = 0x4;
 
-    /// <summary>The PFS mode bit that marks an image HMAC signed.</summary>
+    /// <summary>The mark of an image with signatures.</summary>
     public const ushort SignedModeFlag = 0x1;
 
-    // On-disk superblock field offsets (see LibProsperoPkg.PFS.PfsHeader).
-    private const long ModeFieldOffset = 0x1C;       // ushort PFS mode word
-    private const long UnknownIndexOffset = 0x36C;   // int written alongside the seed
-    private const long SeedFieldOffset = 0x370;      // 16-byte header seed
+    // Places in the superblock.
+    private const long ModeField = 0x1C;
+    private const long SeedField = 0x370;
 
-    /// <summary>The all-zero EKPFS — the standard package key.</summary>
+    /// <summary>So many sectors are read and written at once.</summary>
+    private const int SectorsPerPart = 1024;
+
+    /// <summary>A key with only zeros.</summary>
     public static byte[] ZeroEkpfs => new byte[32];
 
-    /// <summary>
-    /// Reads the PFS superblock of <paramref name="imagePath"/> and reports the fields
-    /// relevant to encryption (version, mode, block size, seed).
-    /// </summary>
+    /// <summary>Reads the superblock of an image.</summary>
     public static ProsperoPfsImageInfo Inspect(string imagePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
         if (!File.Exists(imagePath))
-            throw new FileNotFoundException("PFS image was not found.", imagePath);
+            throw new FileNotFoundException("The image does not exist.", imagePath);
 
         using var fs = File.OpenRead(imagePath);
         var hdr = ProsperoPfsHeader.ReadFromStream(fs);
@@ -127,71 +115,46 @@ public static class ProsperoPfsImage
         };
     }
 
-    /// <summary>
-    /// Returns true when the PFS image at <paramref name="imagePath"/> has the encrypted
-    /// mode flag set in its superblock (i.e. its filesystem sectors are AES-XTS encrypted).
-    /// </summary>
-    /// <param name="imagePath">Path to the PFS image to inspect.</param>
-    /// <returns><c>true</c> if the superblock declares the image encrypted; otherwise <c>false</c>.</returns>
+    /// <summary>True when the image is encrypted.</summary>
     public static bool IsEncrypted(string imagePath) => Inspect(imagePath).Encrypted;
 
-    /// <summary>
-    /// Encrypts a prepared (plaintext) PFS image in place: writes the encrypted-mode bit and
-    /// the seed into the superblock, then AES-XTS-encrypts every filesystem sector after the
-    /// header block.
-    /// </summary>
+    /// <summary>Encrypts an image. The file is changed.</summary>
+    /// <exception cref="InvalidDataException">The image is encrypted already, or the file is not an image.</exception>
     public static ProsperoPfsImageResult EncryptInPlace(
         string imagePath, ProsperoPfsImageOptions? options = null, Action<string>? logger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
-        return Transform(imagePath, imagePath, encrypt: true, options, logger);
+        return Transform(imagePath, encrypt: true, options, logger);
     }
 
-    /// <summary>
-    /// Encrypts a prepared (plaintext) PFS image, writing the result to
-    /// <paramref name="outputPath"/> (the input is left untouched).
-    /// </summary>
+    /// <summary>Encrypts an image into a new file.</summary>
     public static ProsperoPfsImageResult Encrypt(
         string inputImagePath, string outputPath, ProsperoPfsImageOptions? options = null, Action<string>? logger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputImagePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
-        CopyTo(inputImagePath, outputPath);
-        return Transform(outputPath, outputPath, encrypt: true, options, logger);
+        return Transform(inputImagePath, outputPath, encrypt: true, options, logger);
     }
 
-    /// <summary>
-    /// Decrypts an encrypted PFS image in place: AES-XTS-decrypts every filesystem sector
-    /// after the header block and clears the encrypted-mode bit. Inverse of <see cref="EncryptInPlace"/>.
-    /// </summary>
+    /// <summary>Decrypts an image. The file is only changed when the key fits.</summary>
+    /// <exception cref="InvalidDataException">The image is not encrypted, or the key does not fit.</exception>
     public static ProsperoPfsImageResult DecryptInPlace(
         string imagePath, ProsperoPfsImageOptions? options = null, Action<string>? logger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
-        return Transform(imagePath, imagePath, encrypt: false, options, logger);
+        return Transform(imagePath, encrypt: false, options, logger);
     }
 
-    /// <summary>
-    /// Decrypts an encrypted PFS image, writing the plaintext result to
-    /// <paramref name="outputPath"/> (the input is left untouched).
-    /// </summary>
+    /// <summary>Decrypts an image into a new file.</summary>
     public static ProsperoPfsImageResult Decrypt(
         string inputImagePath, string outputPath, ProsperoPfsImageOptions? options = null, Action<string>? logger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(inputImagePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
-        CopyTo(inputImagePath, outputPath);
-        return Transform(outputPath, outputPath, encrypt: false, options, logger);
+        return Transform(inputImagePath, outputPath, encrypt: false, options, logger);
     }
 
-    /// <summary>
-    /// Proves the encrypt/decrypt pair is loss-less for a given image without leaving any
-    /// artefacts: encrypts a temporary copy, decrypts it back and compares the filesystem
-    /// data (every sector after the plaintext header block) to the original exactly.
-    /// The header block legitimately gains the seed + encrypted-mode metadata, so it is
-    /// excluded from the comparison. Used as the self-check that replaces on-hardware
-    /// testing for the image crypto.
-    /// </summary>
+    /// <summary>Encrypts a copy of an image, decrypts it again and compares both. The superblock is different, because it has the seed then.</summary>
     public static bool VerifyRoundTrip(string plaintextImagePath, ProsperoPfsImageOptions? options = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(plaintextImagePath);
@@ -202,8 +165,7 @@ public static class ProsperoPfsImage
             var info = Inspect(plaintextImagePath);
             Encrypt(plaintextImagePath, enc, options);
             Decrypt(enc, dec, options);
-            // Compare the filesystem data region (block 1 onward); the header block carries
-            // the crypto metadata and is expected to differ.
+            // The superblock has the seed now.
             return FilesEqual(plaintextImagePath, dec, fromOffset: info.BlockSize);
         }
         finally
@@ -213,105 +175,119 @@ public static class ProsperoPfsImage
         }
     }
 
-    // The shared encrypt/decrypt engine. Operates on <paramref name="targetPath"/> in place;
-    // callers that want a copy pre-copy the input to the target.
     private static ProsperoPfsImageResult Transform(
         string sourcePath, string targetPath, bool encrypt, ProsperoPfsImageOptions? options, Action<string>? logger)
     {
-        if (!File.Exists(targetPath))
-            throw new FileNotFoundException("PFS image was not found.", targetPath);
-
-        options ??= new ProsperoPfsImageOptions();
-        var log = logger ?? (_ => { });
-        var ekpfs = ResolveEkpfs(options.Ekpfs);
-
-        using var fs = new FileStream(targetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        long length = fs.Length;
-
-        fs.Position = 0;
-        var hdr = ProsperoPfsHeader.ReadFromStream(fs);
-
-        uint blockSize = hdr.BlockSize;
-        if (blockSize == 0 || (blockSize % XtsSectorSize) != 0)
-            throw new InvalidDataException($"PFS block size {blockSize} is not a multiple of the XTS sector size {XtsSectorSize}.");
-        if ((length % XtsSectorSize) != 0)
-            throw new InvalidDataException($"PFS image length {length} is not a multiple of the XTS sector size {XtsSectorSize}.");
-
-        // Decide on the seed: caller-provided > header-resident > freshly generated.
-        byte[] headerSeed = hdr.Seed ?? new byte[16];
-        byte[] seed = options.Seed ?? (IsAllZero(headerSeed) && encrypt ? RandomNumberGenerator.GetBytes(16) : headerSeed);
-        if (seed.Length != 16)
-            throw new ArgumentException("PFS header seed must be exactly 16 bytes.", nameof(options));
-
-        bool alreadyEncrypted = ((ushort)hdr.Mode & EncryptedModeFlag) != 0;
-        if (!encrypt && !alreadyEncrypted)
-            throw new InvalidDataException("The image is not marked encrypted; nothing to decrypt.");
-
-        // For encryption, stamp the seed + encrypted-mode bit into the plaintext superblock so
-        // the kernel can derive the same keys when mounting. For decryption, clear the bit.
-        ushort newMode = encrypt
-            ? (ushort)((ushort)hdr.Mode | EncryptedModeFlag)
-            : (ushort)((ushort)hdr.Mode & ~EncryptedModeFlag);
-        PatchHeader(fs, newMode, encrypt ? seed : null);
-
-        // Derive the AES-XTS (tweak, data) key pair.
-        var (tweakKey, dataKey) = Crypto.PfsGenEncKey(ekpfs, seed, options.NewCrypt);
-        using var transform = new XtsBlockTransform(dataKey, tweakKey);
-
-        long startSector = blockSize / XtsSectorSize; // header block (block 0) stays plaintext
-        long totalSectors = length / XtsSectorSize;
-        var buffer = new byte[XtsSectorSize];
-        long transformed = 0;
-        long reported = -1;
-
-        log($"{(encrypt ? "Encrypting" : "Decrypting")} {Path.GetFileName(targetPath)} " +
-            $"({length:N0} bytes, PFS, block size 0x{blockSize:X})...");
-
-        for (long sector = startSector; sector < totalSectors; sector++)
-        {
-            long offset = sector * XtsSectorSize;
-            fs.Position = offset;
-            ReadExact(fs, buffer);
-            transform.CryptSector(buffer, (ulong)sector, encrypt);
-            fs.Position = offset;
-            fs.Write(buffer, 0, buffer.Length);
-            transformed++;
-
-            long pct = totalSectors <= startSector ? 100 : (sector - startSector + 1) * 100 / (totalSectors - startSector);
-            if (pct != reported) { reported = pct; log($"  {pct,3}%"); }
-        }
-
-        fs.Flush();
-        log($"Done: {transformed:N0} sectors {(encrypt ? "encrypted" : "decrypted")} (seed {Convert.ToHexString(seed.AsSpan(0, 4))}...).");
-
-        return new ProsperoPfsImageResult
-        {
-            OutputPath = targetPath,
-            ImageSize = length,
-            BlockSize = blockSize,
-            SectorsTransformed = transformed,
-            Seed = seed,
-        };
+        if (!File.Exists(sourcePath))
+            throw new FileNotFoundException("The image does not exist.", sourcePath);
+        OutputFile.ThrowIfSource(targetPath, sourcePath);
+        using var target = new OutputFile(targetPath);
+        using (FileStream source = File.OpenRead(sourcePath))
+            source.CopyTo(target.Stream);
+        ProsperoPfsImageResult result = Transform(target.Stream, targetPath, encrypt, options, logger);
+        target.Commit();
+        return result;
     }
 
-    // Writes the mode word (always) and, for encryption, the seed into the plaintext header
-    // using the documented superblock field offsets. Only those bytes are touched.
-    private static void PatchHeader(FileStream fs, ushort mode, byte[]? seed)
+    private static ProsperoPfsImageResult Transform(string imagePath, bool encrypt, ProsperoPfsImageOptions? options, Action<string>? logger)
     {
-        Span<byte> modeBytes = stackalloc byte[2];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(modeBytes, mode);
-        fs.Position = ModeFieldOffset;
-        fs.Write(modeBytes);
+        if (!File.Exists(imagePath))
+            throw new FileNotFoundException("The image does not exist.", imagePath);
+        using var image = new FileStream(imagePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        return Transform(image, imagePath, encrypt, options, logger);
+    }
 
-        if (seed != null)
+    private static ProsperoPfsImageResult Transform(
+        FileStream image, string path, bool encrypt, ProsperoPfsImageOptions? options, Action<string>? logger)
+    {
+        options ??= new ProsperoPfsImageOptions();
+        var log = logger ?? (_ => { });
+        byte[] ekpfs = ResolveEkpfs(options.Ekpfs);
+
+        long length = image.Length;
+        image.Position = 0;
+        ProsperoPfsHeader header = ProsperoPfsHeader.ReadFromStream(image);
+        uint blockSize = header.BlockSize;
+        if (blockSize == 0 || blockSize % XtsSectorSize != 0)
+            throw new InvalidDataException($"The image is damaged. It has the block size {blockSize}.");
+        if (length % XtsSectorSize != 0 || length < 2L * blockSize)
+            throw new InvalidDataException($"The image is not complete. It has {length:N0} bytes.");
+        if (header.Mode.HasFlag(ProsperoPfsMode.Encrypted) == encrypt)
+            throw new InvalidDataException(encrypt ? "The image is already encrypted." : "The image is not encrypted.");
+
+        // The seed of the options, the one in the image, or a new one.
+        byte[] seed = options.Seed ?? (encrypt && IsAllZero(header.Seed) ? RandomNumberGenerator.GetBytes(16) : header.Seed);
+        if (seed.Length != 16)
+            throw new ArgumentException("The seed must have exactly 16 bytes.", nameof(options));
+
+        long firstSector = blockSize / XtsSectorSize, sectors = length / XtsSectorSize;
+        var (tweakKey, dataKey) = encrypt ? Crypto.PfsGenEncKey(ekpfs, seed, options.NewCrypt ?? true) : FindKeys(image, ekpfs, seed, options.NewCrypt, blockSize);
+        log($"{(encrypt ? "Encrypting" : "Decrypting")} {Path.GetFileName(path)} ({length:N0} bytes)...");
+
+        int threads = Environment.ProcessorCount;
+        var parts = new byte[threads][];
+        for (int i = 0; i < threads; i++)
+            parts[i] = new byte[SectorsPerPart * XtsSectorSize];
+        long percent = -1;
+        for (long sector = firstSector; sector < sectors; sector += threads * SectorsPerPart)
         {
-            // The seed is preceded by a 4-byte "unknown index" the writer sets to 0.
-            Span<byte> idx = stackalloc byte[4];
-            fs.Position = UnknownIndexOffset;
-            fs.Write(idx);
-            fs.Position = SeedFieldOffset;
-            fs.Write(seed, 0, 16);
+            long start = sector;
+            int count = (int)Math.Min(threads, (sectors - start + SectorsPerPart - 1) / SectorsPerPart);
+            image.Position = start * XtsSectorSize;
+            for (int i = 0; i < count; i++)
+                image.ReadExactly(Part(i));
+            ParallelWork.Run(count, threads, i =>
+            {
+                using var transform = new XtsBlockTransform(dataKey, tweakKey);
+                Span<byte> part = Part(i);
+                for (int k = 0; k < part.Length; k += XtsSectorSize)
+                    transform.CryptSector(part.Slice(k, XtsSectorSize), (ulong)(start + ((long)i * SectorsPerPart) + (k / XtsSectorSize)), encrypt);
+            });
+            image.Position = start * XtsSectorSize;
+            for (int i = 0; i < count; i++)
+                image.Write(Part(i));
+            long done = Math.Min(start + ((long)count * SectorsPerPart), sectors) * 100 / sectors;
+            if (done != percent)
+                log($"  {percent = done,3}%");
+
+            Span<byte> Part(int number) => parts[number].AsSpan(0, (int)Math.Min(SectorsPerPart, sectors - start - ((long)number * SectorsPerPart)) * XtsSectorSize);
         }
+
+        // The mark is changed at the end, so an image is never marked as encrypted before it is.
+        ushort mode = (ushort)(encrypt ? header.Mode | ProsperoPfsMode.Encrypted : header.Mode & ~ProsperoPfsMode.Encrypted);
+        Span<byte> field = stackalloc byte[sizeof(ushort)];
+        BinaryPrimitives.WriteUInt16LittleEndian(field, mode);
+        image.Position = ModeField;
+        image.Write(field);
+        if (encrypt)
+        {
+            image.Position = SeedField - sizeof(int);
+            image.Write([0, 0, 0, 0]);
+            image.Write(seed);
+        }
+        image.Flush();
+        log("Done.");
+        return new ProsperoPfsImageResult { OutputPath = path, ImageSize = length, BlockSize = blockSize, SectorsTransformed = sectors - firstSector, Seed = seed };
+    }
+
+    /// <summary>Finds the keys of an encrypted image. They fit when the first node is the folder that every image starts with.</summary>
+    private static Tuple<byte[], byte[]> FindKeys(FileStream image, byte[] ekpfs, byte[] seed, bool? newCrypt, uint blockSize)
+    {
+        byte[] encrypted = new byte[XtsSectorSize];
+        image.Position = blockSize;
+        image.ReadExactly(encrypted);
+        foreach (bool way in newCrypt is { } only ? [only] : (bool[])[true, false])
+        {
+            Tuple<byte[], byte[]> keys = Crypto.PfsGenEncKey(ekpfs, seed, way);
+            using var transform = new XtsBlockTransform(keys.Item2, keys.Item1);
+            byte[] sector = [.. encrypted];
+            transform.CryptSector(sector.AsSpan(), blockSize / XtsSectorSize, encrypt: false);
+            var mode = (ProsperoInodeMode)BinaryPrimitives.ReadUInt16LittleEndian(sector);
+            long size = BinaryPrimitives.ReadInt64LittleEndian(sector.AsSpan(8));
+            if (((ushort)mode & 0xF000) == (ushort)ProsperoInodeMode.dir && size > 0 && size < 1L << 40 && size % blockSize == 0)
+                return keys;
+        }
+        throw new InvalidDataException("The keys do not fit to the image. The content ID or the passcode is wrong.");
     }
 
     private static byte[] ResolveEkpfs(byte[]? ekpfs)
@@ -319,47 +295,17 @@ public static class ProsperoPfsImage
         if (ekpfs is null)
             return ZeroEkpfs;
         if (ekpfs.Length != 32)
-            throw new ArgumentException($"EKPFS must be exactly 32 bytes (was {ekpfs.Length}).", nameof(ekpfs));
+            throw new ArgumentException($"The key EKPFS must have exactly 32 bytes. It has {ekpfs.Length}.", nameof(ekpfs));
         return ekpfs;
     }
 
-    private static bool IsAllZero(byte[] data)
-    {
-        foreach (var b in data)
-            if (b != 0) return false;
-        return true;
-    }
-
-    private static void CopyTo(string sourcePath, string outputPath)
-    {
-        if (!File.Exists(sourcePath))
-            throw new FileNotFoundException("PFS image was not found.", sourcePath);
-
-        var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        if (!string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(outputPath), StringComparison.Ordinal))
-            File.Copy(sourcePath, outputPath, overwrite: true);
-    }
-
-    private static void ReadExact(Stream s, byte[] buffer)
-    {
-        int read = 0;
-        while (read < buffer.Length)
-        {
-            int n = s.Read(buffer, read, buffer.Length - read);
-            if (n == 0) throw new EndOfStreamException("Unexpected end of PFS image while reading a sector.");
-            read += n;
-        }
-    }
+    private static bool IsAllZero(byte[] data) => !data.AsSpan().ContainsAnyExcept((byte)0);
 
     private static bool FilesEqual(string a, string b, long fromOffset = 0)
     {
-        var fa = new FileInfo(a);
-        var fb = new FileInfo(b);
-        if (fa.Length != fb.Length) return false;
-
-        using var sa = fa.OpenRead();
-        using var sb = fb.OpenRead();
+        using FileStream sa = File.OpenRead(a), sb = File.OpenRead(b);
+        if (sa.Length != sb.Length)
+            return false;
         sa.Position = fromOffset;
         sb.Position = fromOffset;
         var ba = new byte[1 << 16];

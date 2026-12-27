@@ -1,25 +1,25 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// PS5 application-type model. A PS5 package records its application type through the
-// sce_sys/param.json applicationDrmType bucket (and, for some titles, contentBadgeType). This type
-// maps a human-facing application type name ("Paid Standalone Full App", "Upgradable App",
-// "Demo App" and "Freemium App") onto the param.json fields the builder writes.
+// The type of an application and its name in param.json (applicationDrmType). The publishing tools know four values:
 //
-// Integer codes: 0 = not specified, 1 = paid standalone, 2 = upgradable, 3 = demo, 4 = freemium.
-
+//   standard     the full version, with a license
+//   upgradable   a trial that becomes the full version with another license
+//   demo         a demo, with a license
+//   free         an application without a license
+//
+// A fake-signed package always has a license for the full version, so everything except a demo is "standard" in it.
 #nullable enable
 using System;
 
 namespace LibProsperoPkg;
 
 /// <summary>
-/// The PS5 application type. The numeric values are internal enum codes mapped onto the
-/// <c>sce_sys/param.json</c> <c>applicationDrmType</c> bucket the builder writes.
+/// The PS5 application type.
 /// </summary>
 public enum ProsperoApplicationType
 {
-    /// <summary>No specific application type (code <c>0</c>, "Not specified"). Treated as a free app.</summary>
+    /// <summary>No specific application type (code <c>0</c>, "Not specified"). It is a full application.</summary>
     NotSpecified = 0,
 
     /// <summary>A full, paid standalone application (code <c>1</c>, "Paid Standalone Full App").</summary>
@@ -36,34 +36,18 @@ public enum ProsperoApplicationType
 }
 
 /// <summary>
-/// Maps <see cref="ProsperoApplicationType"/> onto the PS5 <c>sce_sys/param.json</c> fields the
-/// builder emits. The monetization/DRM bucket is written as <c>applicationDrmType</c>, and the
-/// <c>pfsimage.xml</c> <c>&lt;application-type&gt;</c> mirrors it.
+/// The names of the application types and their values in param.json. See the file header.
 /// </summary>
 public static class ProsperoApplicationTypes
 {
-    /// <summary>The <c>param.json</c> <c>applicationDrmType</c> token for a debug/homebrew "free" package.</summary>
-    public const string DrmFree = "free";
-
-    /// <summary>The <c>param.json</c> <c>applicationDrmType</c> token for a paid package (the default).</summary>
+    /// <summary>applicationDrmType of a full application.</summary>
     public const string DrmStandard = "standard";
 
-    /// <summary>The <c>param.json</c> <c>applicationDrmType</c> token for a free-to-play package.</summary>
-    public const string DrmFreemium = "freemium";
+    /// <summary>applicationDrmType of a demo.</summary>
+    public const string DrmDemo = "demo";
 
-    /// <summary>
-    /// The <c>applicationDrmType</c> bucket a given application type maps to. Paid and upgradable
-    /// apps are <c>standard</c>; freemium is <c>freemium</c>; demo and unspecified default to
-    /// <c>free</c>.
-    /// </summary>
-    public static string ApplicationDrmType(ProsperoApplicationType type) => type switch
-    {
-        ProsperoApplicationType.PaidStandaloneFullApp => DrmStandard,
-        ProsperoApplicationType.UpgradableApp => DrmStandard,
-        ProsperoApplicationType.FreemiumApp => DrmFreemium,
-        ProsperoApplicationType.DemoApp => DrmFree,
-        _ => DrmFree,
-    };
+    /// <summary>applicationDrmType for a fake-signed package.</summary>
+    public static string ApplicationDrmType(ProsperoApplicationType type) => type == ProsperoApplicationType.DemoApp ? DrmDemo : DrmStandard;
 
     /// <summary>The display name for an application type.</summary>
     public static string DisplayName(ProsperoApplicationType type) => type switch

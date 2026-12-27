@@ -1,9 +1,7 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Reader/writer model for the manifest.json document that ships alongside framework-based system
-// applications. The document is kept as a live JsonObject so every property round-trips exactly,
-// with typed accessors for the recognised keys and the nested applicationData block.
+// Reads and writes manifest.json of system applications. Unknown values stay as they are.
 
 using System;
 using System.Collections.Generic;
@@ -16,7 +14,7 @@ using System.Text.Json.Nodes;
 
 namespace LibProsperoPkg.Metadata;
 
-/// <summary>The recognised <c>manifest.json</c> property names.</summary>
+/// <summary>The names of the known values.</summary>
 public static class ProsperoManifestKeys
 {
     /// <summary><c>applicationName</c> string.</summary>
@@ -57,14 +55,11 @@ public static class ProsperoManifestKeys
 }
 
 /// <summary>
-/// The <c>manifest.json</c> document. Backed by a mutable <see cref="JsonObject"/>
-/// (<see cref="Root"/>) so arbitrary keys are preserved on load/save, with typed accessors for the
-/// recognised keys and the nested <c>applicationData</c> block. Property order is preserved on
-/// round-trip; created documents use the canonical field order.
+/// The file <c>manifest.json</c> of a system application. All values stay in the document, also unknown ones, and keep their order.
 /// </summary>
 public sealed class ProsperoManifest
 {
-    /// <summary>The field order used by <see cref="Create"/> and the canonical writer.</summary>
+    /// <summary>The usual order of the known values.</summary>
     private static readonly string[] CanonicalOrder =
     [
         ProsperoManifestKeys.ApplicationName,
@@ -76,7 +71,7 @@ public sealed class ProsperoManifest
         ProsperoManifestKeys.ReactNativePlaystationVersion,
         ProsperoManifestKeys.ApplicationData,
         ProsperoManifestKeys.TwinTurbo,
-        // Optional keys have no established corpus position; they follow the fixed core order.
+        // The other ones are behind them.
         ProsperoManifestKeys.EnableAccessibility,
         ProsperoManifestKeys.EnableHttpCache,
     ];
@@ -197,7 +192,7 @@ public sealed class ProsperoManifest
         ArgumentNullException.ThrowIfNull(values);
         var arr = new JsonArray();
         foreach (string value in values)
-            arr.Add(value);
+            arr.Add((JsonNode?)value);
         Root[ProsperoManifestKeys.EnableAccessibility] = arr;
     }
 
@@ -218,11 +213,10 @@ public sealed class ProsperoManifest
         }
     }
 
-    /// <summary>
-    /// Serializes the document. When <paramref name="canonical"/> is <see langword="true"/> the
-    /// recognised keys are written in the canonical field order (unrecognised keys follow, in their
-    /// current order); non-ASCII characters are written literally.
-    /// </summary>
+    /// <summary>The document as text.</summary>
+    /// <param name="canonical">True to write the known values in their usual order, with all others behind them.</param>
+    /// <param name="indented">True for one value per line.</param>
+    /// <param name="indentSize">Number of spaces for each level.</param>
     public string ToJson(bool canonical = false, bool indented = true, int indentSize = 4)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(indentSize);
@@ -247,14 +241,20 @@ public sealed class ProsperoManifest
     public ProsperoManifest Clone() => new((JsonObject)Root.DeepClone());
 
     /// <summary>Parses a document from JSON text.</summary>
-    /// <exception cref="InvalidDataException">The root is not a JSON object.</exception>
+    /// <exception cref="InvalidDataException">The text is no JSON, or the root is not a JSON object.</exception>
     public static ProsperoManifest Parse(string json)
     {
         ArgumentException.ThrowIfNullOrEmpty(json);
-        JsonNode? node = JsonNode.Parse(json);
-        return node is JsonObject obj
-            ? new ProsperoManifest(obj)
-            : throw new InvalidDataException("manifest.json root is not a JSON object.");
+        try
+        {
+            return JsonNode.Parse(json) is JsonObject obj
+                ? new ProsperoManifest(obj)
+                : throw new InvalidDataException("manifest.json has no values.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"manifest.json is damaged. {ex.Message}", ex);
+        }
     }
 
     /// <summary>Reads and parses a <c>manifest.json</c> file.</summary>
@@ -264,11 +264,7 @@ public sealed class ProsperoManifest
         return Parse(File.ReadAllText(path));
     }
 
-    /// <summary>
-    /// Builds a document with the required fields in canonical order: the application name and
-    /// version, the title id, the framework version, an <c>applicationData.branchType</c> and the
-    /// <c>twinTurbo</c> flag.
-    /// </summary>
+    /// <summary>Makes a document with the values that every application needs, in their usual order.</summary>
     public static ProsperoManifest Create(
         string applicationName,
         string applicationVersion,

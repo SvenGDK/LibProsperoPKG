@@ -1,53 +1,49 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// Launch-readiness inspection for a debug application tree. The console launch service prepares a
-// title through a fixed chain: it mounts the application workspace, runs a path/directory check, then
-// hands the process to the system-core daemon which loads and starts the modules. Two conditions
-// decide whether that chain completes for a self-authored or converted title on a debug-mode console:
-// every executable module must be a plaintext module the loader accepts (a fake-authority SELF, or a
-// raw ELF the builder fake-signs), and the metadata must be a param.json rather than the older
-// param.sfo, which the launch service refuses. This type reads an application root, classifies each
-// executable module, and reports whether the tree meets those conditions. It never signs, mounts, or
-// launches anything; it only inspects.
+// Checks whether a console with kstuff can start an application. The console loads eboot.bin and its libraries, and
+// it reads sce_sys/param.json. A program starts when it is readable and fake-signed. The package builder signs plain
+// ELF files and renews older signatures, so both are only a problem in a finished package. Encrypted programs and the
+// older param.sfo do not work. The files are only read.
 
 #nullable enable
+using LibProsperoPkg.PFS;
+using LibProsperoPkg.PKG;
 using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
 namespace LibProsperoPkg.Content;
 
-/// <summary>How an executable module presents to the module loader on a debug-mode console.</summary>
+/// <summary>What a program or library is.</summary>
 public enum ModuleAuthorityKind
 {
-    /// <summary>The file is neither an ELF nor a SELF container.</summary>
+    /// <summary>The file is no program.</summary>
     NotExecutable = 0,
 
-    /// <summary>A raw ELF module. The builder fake-signs it, so it starts on a debug-mode console.</summary>
+    /// <summary>A plain ELF file. It starts after the package builder has signed it.</summary>
     RawElf = 1,
 
-    /// <summary>A plaintext SELF whose authority id carries the fake-authority prefix. Starts on a debug-mode console.</summary>
+    /// <summary>A fake-signed program. It can start.</summary>
     FakeAuthoritySelf = 2,
 
-    /// <summary>A plaintext SELF whose authority id is a genuine prefix. Relies on the console-provided module.</summary>
+    /// <summary>A readable program with another signature. It cannot start.</summary>
     GenuineAuthoritySelf = 3,
 
-    /// <summary>A plaintext SELF whose authority prefix is neither fake nor a known genuine value.</summary>
+    /// <summary>A program whose header is damaged or not complete.</summary>
     UnknownAuthoritySelf = 4,
 
-    /// <summary>A signed and encrypted module. It needs the sealed key path and will not start on a debug-mode console.</summary>
+    /// <summary>An encrypted program. Only the console that it was made for can start it.</summary>
     SignedEncrypted = 5,
 }
 
-/// <summary>Launch classification of a single executable module.</summary>
-/// <param name="Path">Path of the module, relative to the inspected root.</param>
-/// <param name="Kind">How the module presents to the loader.</param>
-/// <param name="AuthorityId">The SELF authority id, or 0 when the module is not a SELF.</param>
-/// <param name="WillRunOnDebugConsole">Whether the module starts on a debug-mode console as packaged.</param>
-/// <param name="Note">A short description of the classification.</param>
+/// <summary>A program or library of an application.</summary>
+/// <param name="Path">Its path in the folder of the application.</param>
+/// <param name="Kind">What it is.</param>
+/// <param name="AuthorityId">The authority ID in its signature, or 0 when it has none.</param>
+/// <param name="WillRunOnDebugConsole">True when it can start: in a folder after the package builder has packed it, in a package as it is.</param>
+/// <param name="Note">The same in one sentence.</param>
 public sealed record ModuleLaunchReadiness(
     string Path,
     ModuleAuthorityKind Kind,
@@ -55,83 +51,65 @@ public sealed record ModuleLaunchReadiness(
     bool WillRunOnDebugConsole,
     string Note);
 
-/// <summary>The launch-readiness report for an application root.</summary>
+/// <summary>The report about an application.</summary>
 public sealed class ProsperoLaunchReadinessReport
 {
-    /// <summary>The inspected application root.</summary>
+    /// <summary>The folder of the application, or its package.</summary>
     public required string AppRoot { get; init; }
 
-    /// <summary>Classification of every executable module found under the root.</summary>
+    /// <summary>All programs and libraries.</summary>
     public required IReadOnlyList<ModuleLaunchReadiness> Modules { get; init; }
 
-    /// <summary>Whether a main <c>eboot.bin</c> is present at the root.</summary>
+    /// <summary>True when there is an <c>eboot.bin</c>.</summary>
     public required bool HasEboot { get; init; }
 
-    /// <summary>Whether <c>sce_sys/param.json</c> is present.</summary>
+    /// <summary>True when there is a <c>sce_sys/param.json</c>.</summary>
     public required bool HasParamJson { get; init; }
 
-    /// <summary>Whether a <c>sce_sys/param.sfo</c> is present. The launch service refuses this metadata form.</summary>
+    /// <summary>True when there is a <c>sce_sys/param.sfo</c>. The PS5 does not start applications with it.</summary>
     public required bool HasParamSfo { get; init; }
 
-    /// <summary>
-    /// Whether the tree carries fake-authority or raw modules, which start only on a debug-mode console.
-    /// A tree of solely genuine-authority modules does not set this.
-    /// </summary>
+    /// <summary>True when there are fake-signed programs or plain ELF files. They need a console with kstuff.</summary>
     public required bool RequiresDebugConsole { get; init; }
 
-    /// <summary>Blocking reasons that keep the tree from starting. Empty when the tree is launch-ready.</summary>
+    /// <summary>Everything that keeps the application from starting. Empty when it can start.</summary>
     public required IReadOnlyList<string> Issues { get; init; }
 
-    /// <summary>Whether the tree meets every launch condition.</summary>
+    /// <summary>True when the application can start.</summary>
     public bool IsLaunchReady => Issues.Count == 0;
 }
 
-/// <summary>
-/// Reads an application root and reports whether its executable modules and metadata satisfy the
-/// console launch conditions for a debug-mode console. See the file header for the model.
-/// </summary>
+/// <summary>Checks whether a console can start an application. See the file header.</summary>
 public static class ProsperoLaunchReadiness
 {
-    private const uint ElfMagic = 0x464C457FU;      // 0x7F 'E' 'L' 'F'
-    private const uint SelfMagic = 0xEEF51454U;     // SELF container magic on disk (fake and genuine alike)
+    // The header has its size in 16 bits.
+    internal const int HeaderWindow = 0x10000;
 
-    private const ulong AuthorityMask = 0xFF00000000000000UL;
-    private const ulong FakeAuthorityPrefix = 0x3100000000000000UL;
-    private const ulong GenuineAuthorityPrefix = 0x4500000000000000UL;
+    // eboot.bin is found by its name, libraries by their ending.
+    private static readonly string[] ModuleExtensions = [".prx", ".sprx"];
 
-    // A 2 MiB window is larger than any real module header plus segment table, so a classification read
-    // never needs the whole of a large module file.
-    private const int HeaderWindow = 0x200000;
+    // The content type of a package with an application. Add-ons have others, and no program.
+    private const uint ApplicationType = 0x20;
 
-    // eboot.bin is inspected explicitly by name; the recursive scan looks for the module extensions.
-    private static readonly string[] ModuleExtensions = { ".prx", ".sprx" };
+    // Every package has the encrypted right.sprx here. The console loads it with its own keys.
+    private const string SystemModules = "sce_sys/about/";
 
-    /// <summary>Classifies a single module from its bytes.</summary>
-    /// <param name="path">Path recorded on the result.</param>
-    /// <param name="data">The module bytes. Only the header region is read.</param>
+    /// <summary>The programs that are still encrypted, for the warnings about a package.</summary>
+    internal static IEnumerable<string> FindEncryptedPrograms(ProsperoSourceTree files)
+        => files.Files.Where(f => ProsperoModuleSigner.HasProgramName(f.Path) && !f.Path.StartsWith(SystemModules, StringComparison.OrdinalIgnoreCase)
+            && InspectModule(f.Path, f.ReadStart(HeaderWindow)).Kind == ModuleAuthorityKind.SignedEncrypted).Select(f => f.Path);
+
+    /// <summary>Checks a program or library.</summary>
+    /// <param name="path">Its path for the result.</param>
+    /// <param name="data">Its content. The first 64 KiB are enough.</param>
     public static ModuleLaunchReadiness InspectModule(string path, ReadOnlySpan<byte> data)
     {
-        if (data.Length < 4)
-            return new ModuleLaunchReadiness(path, ModuleAuthorityKind.NotExecutable, 0, false, "File is too short to classify.");
-
-        uint magic = BinaryPrimitives.ReadUInt32LittleEndian(data);
-
-        if (magic == ElfMagic)
+        if (ProsperoFself.IsElf(data))
             return new ModuleLaunchReadiness(path, ModuleAuthorityKind.RawElf, 0, true,
-                "Raw ELF module; the builder fake-signs it, so it starts on a debug-mode console.");
+                "This is a plain ELF file. It starts after the package builder has signed it.");
+        if (!ProsperoFself.IsSelf(data))
+            return new ModuleLaunchReadiness(path, ModuleAuthorityKind.NotExecutable, 0, false, "This is not a program.");
 
-        // On disk a signed/encrypted module and a fake-self carry the same SELF magic; they are told
-        // apart by the extended-info authority id, so both route through ClassifySelf. A genuine
-        // (non-fake) authority or an unreadable encrypted header is reported as not launch-ready.
-        if (magic == SelfMagic)
-            return ClassifySelf(path, data);
-
-        return new ModuleLaunchReadiness(path, ModuleAuthorityKind.NotExecutable, 0, false,
-            "Not an ELF or SELF module.");
-    }
-
-    private static ModuleLaunchReadiness ClassifySelf(string path, ReadOnlySpan<byte> data)
-    {
         SelfImage image;
         try
         {
@@ -140,115 +118,127 @@ public static class ProsperoLaunchReadiness
         catch (InvalidDataException ex)
         {
             return new ModuleLaunchReadiness(path, ModuleAuthorityKind.UnknownAuthoritySelf, 0, false,
-                $"SELF header could not be parsed: {ex.Message}");
+                $"The header of the program cannot be read. {ex.Message}");
         }
 
+        ulong authority = image.ExtInfo?.AuthorityId ?? 0;
+        if (image.Elf.Length == 0 || image.Segments.Any(segment => segment.Encrypted))
+            return new ModuleLaunchReadiness(path, ModuleAuthorityKind.SignedEncrypted, authority, false,
+                "The program is encrypted and cannot start.");
         if (image.ExtInfo is null)
             return new ModuleLaunchReadiness(path, ModuleAuthorityKind.UnknownAuthoritySelf, 0, false,
-                "SELF has no extended info; authority id is unavailable.");
-
-        ulong authority = image.ExtInfo.AuthorityId;
-        ulong prefix = authority & AuthorityMask;
-
-        if (prefix == FakeAuthorityPrefix)
-            return new ModuleLaunchReadiness(path, ModuleAuthorityKind.FakeAuthoritySelf, authority, true,
-                "Fake-authority SELF; starts on a debug-mode console.");
-
-        if (prefix == GenuineAuthorityPrefix)
+                "The signature of the program is not complete.");
+        if (image.ExtInfo.ProgramType != ProsperoFself.FakeProgramType)
             return new ModuleLaunchReadiness(path, ModuleAuthorityKind.GenuineAuthoritySelf, authority, false,
-                "Genuine-authority SELF; relies on the console-provided module and does not start from this package on a debug-mode console.");
-
-        return new ModuleLaunchReadiness(path, ModuleAuthorityKind.UnknownAuthoritySelf, authority, false,
-            "SELF authority prefix is neither fake nor a known genuine value.");
+                "The program has another signature and cannot start.");
+        return image.Segments.Any(segment => segment.Compressed)
+            ? new ModuleLaunchReadiness(path, ModuleAuthorityKind.FakeAuthoritySelf, authority, false,
+                "The program is fake-signed, but its data is packed. kstuff cannot read it.")
+            : new ModuleLaunchReadiness(path, ModuleAuthorityKind.FakeAuthoritySelf, authority, true,
+                "The program is fake-signed and can start.");
     }
 
-    /// <summary>
-    /// Inspects an application root (the folder that holds <c>eboot.bin</c> and <c>sce_sys/</c>) and
-    /// reports whether it meets the launch conditions for a debug-mode console.
-    /// </summary>
-    /// <param name="appRoot">The application root folder.</param>
-    /// <exception cref="ArgumentException"><paramref name="appRoot"/> is empty or missing.</exception>
+    /// <summary>In a finished package nothing signs the programs any more.</summary>
+    private static ModuleLaunchReadiness InspectPackedModule(string path, ReadOnlySpan<byte> data)
+    {
+        ModuleLaunchReadiness module = InspectModule(path, data);
+        if (!module.WillRunOnDebugConsole || (module.Kind == ModuleAuthorityKind.FakeAuthoritySelf && (ProsperoFself.HasPackageForm(data) || ProsperoModuleSigner.IsReplacedLibrary(path))))
+            return module;
+        return module with
+        {
+            WillRunOnDebugConsole = false,
+            Note = module.Kind == ModuleAuthorityKind.RawElf ? "The program has no signature and cannot start."
+                : ProsperoFself.IsForPs4(ProsperoFself.Parse(data).Elf) ? "The program is marked for the PS4, so kstuff gives it the rights of a PS4 program."
+                : "The program has an older signature. It starts from a folder, but not from a package.",
+        };
+    }
+
+    /// <summary>Checks an application.</summary>
+    /// <param name="appRoot">Its folder with <c>eboot.bin</c> and <c>sce_sys</c>.</param>
+    /// <exception cref="ArgumentException">The folder does not exist.</exception>
     public static ProsperoLaunchReadinessReport InspectAppRoot(string appRoot)
     {
         if (string.IsNullOrWhiteSpace(appRoot) || !Directory.Exists(appRoot))
-            throw new ArgumentException("Application root does not exist.", nameof(appRoot));
+            throw new ArgumentException("The folder of the application does not exist.", nameof(appRoot));
 
         string root = Path.GetFullPath(appRoot);
-        var modules = new List<ModuleLaunchReadiness>();
+        return InspectFiles(root, ProsperoSourceTree.Read(root));
+    }
+
+    /// <summary>Checks the files of an application that are not all in one folder, for example the ones of a project.</summary>
+    /// <param name="root">The folder or project for the report.</param>
+    /// <param name="files">The files.</param>
+    public static ProsperoLaunchReadinessReport InspectFiles(string root, ProsperoSourceTree files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        return Inspect(root, files, isPackage: false, needsProgram: true);
+    }
+
+    /// <summary>Checks the programs in a package. An add-on needs none.</summary>
+    /// <param name="package">An open package.</param>
+    /// <exception cref="ProsperoExtractionException">The package is damaged.</exception>
+    public static ProsperoLaunchReadinessReport InspectPackage(ProsperoPackageReader package)
+    {
+        ArgumentNullException.ThrowIfNull(package);
+        // The files of an application can be very large, so only the beginning of its programs is read.
+        List<ProsperoSourceFile> files = [.. package.Files.Select(file => new ProsperoSourceFile(file.RelativePath, null,
+            HasModuleName(file.RelativePath) ? package.ReadStart(file.RelativePath, HeaderWindow) : []))];
+        if (package.Package.Entries.FirstOrDefault(entry => entry.Id == ProsperoEntryId.ParamJson) is { } param && package.ReadEntry(param) is { } data)
+            files.Add(new ProsperoSourceFile("sce_sys/param.json", null, data));
+        return Inspect(package.PackagePath, new ProsperoSourceTree([], files), isPackage: true, needsProgram: package.Package.Header?.ContentType == ApplicationType);
+    }
+
+    private static bool HasModuleName(string path) => path.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase)
+        || (ModuleExtensions.Contains(Path.GetExtension(path).ToLowerInvariant()) && !path.StartsWith(SystemModules, StringComparison.OrdinalIgnoreCase));
+
+    private static ProsperoLaunchReadinessReport Inspect(string root, ProsperoSourceTree files, bool isPackage, bool needsProgram)
+    {
+        ProsperoSourceFile? eboot = files.Find("eboot.bin");
+        bool hasEboot = eboot is not null;
+        List<ModuleLaunchReadiness> modules =
+        [
+            .. files.Files.Where(f => HasModuleName(f.Path)).OrderBy(f => f != eboot).ThenBy(f => f.Path, StringComparer.OrdinalIgnoreCase)
+                .Select(f => isPackage ? InspectPackedModule(f.Path, f.ReadStart(HeaderWindow)) : InspectModule(f.Path, f.ReadStart(HeaderWindow)))
+                .Where(m => m.Kind != ModuleAuthorityKind.NotExecutable),
+        ];
         var issues = new List<string>();
-
-        string ebootPath = Path.Combine(root, "eboot.bin");
-        bool hasEboot = File.Exists(ebootPath);
-
-        var moduleFiles = new List<string>();
-        if (hasEboot)
-            moduleFiles.Add(ebootPath);
-        moduleFiles.AddRange(Directory
-            .EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Where(f => ModuleExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
-        moduleFiles = moduleFiles
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        foreach (string file in moduleFiles)
-        {
-            string rel = Path.GetRelativePath(root, file).Replace('\\', '/');
-            ModuleLaunchReadiness result = InspectModule(rel, ReadHeaderWindow(file));
-            if (result.Kind == ModuleAuthorityKind.NotExecutable)
-                continue;
-            modules.Add(result);
-        }
-
-        bool hasParamJson = File.Exists(Path.Combine(root, "sce_sys", "param.json"));
-        bool hasParamSfo = File.Exists(Path.Combine(root, "sce_sys", "param.sfo"));
+        ProsperoSourceFile? param = files.Find("sce_sys/param.json");
+        bool hasParamSfo = files.Find("sce_sys/param.sfo") is not null;
         bool requiresDebugConsole = modules.Any(m =>
             m.Kind is ModuleAuthorityKind.FakeAuthoritySelf or ModuleAuthorityKind.RawElf);
 
-        if (!hasEboot)
-            issues.Add("No eboot.bin at the application root.");
+        if (!hasEboot && needsProgram && !(param is not null && HasLink(param)))
+            issues.Add("There is no eboot.bin.");
 
-        var mainModule = modules.FirstOrDefault(m => m.Path == "eboot.bin");
+        ModuleLaunchReadiness? mainModule = modules.Find(m => m.Path == eboot?.Path);
         if (hasEboot && mainModule is null)
-            issues.Add("eboot.bin is present but is not a loadable ELF or SELF module; it will not start.");
+            issues.Add("eboot.bin is not a program.");
         else if (hasEboot && mainModule is not null && !mainModule.WillRunOnDebugConsole)
-            issues.Add($"eboot.bin will not start on a debug-mode console: {mainModule.Note}");
+            issues.Add($"eboot.bin: {mainModule.Note}");
 
-        var blocked = modules
-            .Where(m => m.Kind == ModuleAuthorityKind.SignedEncrypted)
-            .ToList();
-        foreach (var m in blocked)
-            issues.Add($"Module '{m.Path}' is signed and encrypted; it will not start on a debug-mode console.");
+        issues.AddRange(modules.Where(m => !m.WillRunOnDebugConsole && m != mainModule).Select(m => $"{m.Path}: {m.Note}"));
 
-        if (!hasParamJson)
-            issues.Add("No sce_sys/param.json; the launch service needs the param.json metadata form.");
+        if (param is null)
+            issues.Add("There is no sce_sys/param.json.");
         if (hasParamSfo)
-            issues.Add("A sce_sys/param.sfo is present; the launch service refuses the param.sfo metadata form.");
+            issues.Add("There is a sce_sys/param.sfo. The PS5 does not start applications with it.");
 
         return new ProsperoLaunchReadinessReport
         {
             AppRoot = root,
             Modules = modules,
             HasEboot = hasEboot,
-            HasParamJson = hasParamJson,
+            HasParamJson = param is not null,
             HasParamSfo = hasParamSfo,
             RequiresDebugConsole = requiresDebugConsole,
             Issues = issues,
         };
     }
 
-    private static byte[] ReadHeaderWindow(string path)
+    /// <summary>Shortcuts only open an address and need no program.</summary>
+    private static bool HasLink(ProsperoSourceFile param)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        int length = (int)Math.Min(stream.Length, HeaderWindow);
-        var buffer = new byte[length];
-        int read = 0;
-        while (read < length)
-        {
-            int n = stream.Read(buffer, read, length - read);
-            if (n == 0) break;
-            read += n;
-        }
-        return read == length ? buffer : buffer[..read];
+        try { return ProsperoPackageParam.Read(param.Read()).HasLink; }
+        catch (InvalidDataException) { return false; }
     }
 }

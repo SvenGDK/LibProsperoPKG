@@ -1,20 +1,12 @@
 // LibProsperoPkg - A library for building and inspecting PS5 packages.
 // Copyright (C) 2026 SvenGDK
 //
-// ---------------------------------------------------------------------------------------------------
-// Kraken (newLZ) decoder for PFSv3 Kraken blocks: entropy-coded
-// literals/commands/offsets/lengths, the post-seed 0x80 "excess" framing, and both literal models,
-// including the excess-substream length escapes and continuation-byte excess-count parse.
+// Unpacks Kraken blocks.
 //
-// Portions of the decode logic carry a GPLv3 attribution; see NOTICE. LibProsperoPkg as a whole is
-// licensed under the GNU GPLv3; section 13 of the GPLv3 expressly permits conveying a work that
-// links/combines GPLv3-covered code. Uses byte[]/int indices only.
+// Parts of this file come from a program with the license GPLv3, see NOTICE. LibProsperoPkg has the same license.
 //
-// Supported chunk-decode (DecodeBytes) array types: 0 (raw / memcpy-short) and 2/4 (Huffman, both
-// code-length encodings + single/triple stream split). Types 1 (TANS), 3 (RLE) and 5 (recursive /
-// multi-array) are reported as unsupported; level-7 nwonly blocks observed here use only
-// raw + Huffman, but the dispatcher surfaces any unsupported type cleanly rather than silently failing.
-// ---------------------------------------------------------------------------------------------------
+// The coded arrays in a block can be stored, or have codes of different lengths (Huffman). The packages of the
+// publishing tools have no others, and other ones give an error.
 #nullable enable
 using System;
 using System.Buffers.Binary;
@@ -22,59 +14,42 @@ using System.Numerics;
 
 namespace LibProsperoPkg.PFS.Compression.Oodle;
 
-/// <summary>The outcome of a Kraken decode attempt.</summary>
+/// <summary>The result of <see cref="KrakenDecoder"/>.</summary>
 internal enum KrakenDecodeStatus
 {
-    /// <summary>The block decoded successfully into the destination buffer.</summary>
+    /// <summary>The block was unpacked.</summary>
     Success = 0,
 
-    /// <summary>The block's framing, sizes or arrays were inconsistent (corrupt or unexpected input).</summary>
+    /// <summary>The block is damaged.</summary>
     Malformed = 1,
 
-    /// <summary>An entropy array used a coding the managed decoder does not implement (TANS/RLE/recursive).</summary>
+    /// <summary>An array has a coding that packages do not use.</summary>
     UnsupportedEntropy = 2,
 
-    /// <summary>The chunk used an excess/control form the managed decoder does not implement.</summary>
+    /// <summary>The block has a form that packages do not use.</summary>
     UnsupportedExcessMode = 3,
 }
 
-/// <summary>
-/// A complete managed Kraken (newLZ) chunk decoder. Decodes one PFS block (one or two internal
-/// newLZ chunks) into a caller-supplied destination buffer. This is the production decoder used by
-/// <see cref="ProsperoCompressedPfsFile"/> to read both this library's own output and compatible encoded blocks.
-/// </summary>
+/// <summary>Unpacks a block of a package or container. It has one or two halves with up to 128 KiB.</summary>
 internal static class KrakenDecoder
 {
     private const int ChunkMax = 0x20000; // a single newLZ chunk decodes at most 128 KiB
     private const int SeedSize = 8;
 
-    // Boundary flag byte bits (the on-disk id=3 entry's per-chunk markers).
-    // The low nibble describes the first sub-chunk, the high nibble the second: a 256 KiB block is two
-    // 128 KiB sub-chunks whose types are INDEPENDENT (newLZ or bare-entropy), so each is decoded on its
-    // own per these bits. These bits cover newLZ, entropy, and mixed inputs and align with the
-    // frame rebuilder's bit-38 newLZ flag.
-    // The flag byte is two independent 4-bit groups, one per sub-chunk: bit 0 literal model,
-    // bit 1 LZ enable, bit 2 restart (decode at output position 0), bit 3 verbatim copy — and
-    // bits 4..7 the same four for sub-chunk 1. Sub-chunk 0 always decodes at position 0, so its
-    // restart bit carries no extra information; the verbatim-copy bits agree with the authoritative
-    // size test (compressed length == uncompressed length) and are not read.
+    // The kinds of the two halves, 4 bits for each of them: the literals are differences to the last match, the half has matches,
+    // it does not refer to the first half, and it is stored as it is. The first half never refers to anything, and the size
+    // already tells whether a half is stored.
     private const int Chunk0SubLitBit = 0x01; // chunk0 literal model: set = sub/delta (mode 0), clear = raw (mode 1)
     private const int Chunk0NewLzBit = 0x02;  // chunk0 is newLZ; clear = bare-entropy array
     private const int Chunk1SubLitBit = 0x10; // chunk1 literal model (same encoding as chunk0)
     private const int Chunk1NewLzBit = 0x20;  // chunk1 is newLZ; clear = bare-entropy array
     private const int Chunk1RestartBit = 0x40; // chunk1 decodes at output position 0 instead of ChunkMax
 
-    /// <summary>
-    /// Decodes a whole PFS block (the section-7 payload) into <paramref name="dst"/> (sized to the
-    /// block's exact uncompressed length). <paramref name="flags"/> is the block's on-disk boundary
-    /// flag byte; <paramref name="firstChunkComp"/> is the first sub-chunk's compressed size (from the
-    /// boundary size hint) and is only consulted when the block spans two sub-chunks (its uncompressed
-    /// size exceeds one 128 KiB chunk). A two-chunk block's sub-chunks have INDEPENDENT types — each is
-    /// newLZ or a bare-entropy <c>Kraken_DecodeBytes</c> array selected by <paramref name="flags"/>
-    /// (chunk0: bit <c>0x02</c>; chunk1: bit <c>0x20</c>) — so they are decoded separately, the second
-    /// seedless and able to back-reference the first. The literal model for each newLZ sub-chunk comes
-    /// from its low bit (chunk0 <c>0x01</c>, chunk1 <c>0x10</c>): set = sub/delta, clear = raw.
-    /// </summary>
+    /// <summary>Unpacks a block.</summary>
+    /// <param name="payload">The packed block.</param>
+    /// <param name="dst">Gets the data. It has exactly the size of the unpacked block.</param>
+    /// <param name="flags">The kinds of the halves, see the constants.</param>
+    /// <param name="firstChunkComp">The packed size of the first half. It is only used for blocks with two halves.</param>
     public static KrakenDecodeStatus DecodeBlock(
         ReadOnlySpan<byte> payload, int flags, int firstChunkComp, Span<byte> dst)
     {
@@ -84,8 +59,6 @@ internal static class KrakenDecoder
         byte[] src = payload.ToArray();
         byte[] outBuf = new byte[dst.Length];
 
-        // Sub-chunk geometry. The size hint carries sub-chunk 0's compressed length for every block,
-        // so both sub-chunks are located the same way whether or not the block is split.
         int chunk0Dst = dst.Length < ChunkMax ? dst.Length : ChunkMax;
         int chunk1Dst = dst.Length - chunk0Dst;
         int chunk0Comp = chunk1Dst == 0 ? src.Length : firstChunkComp;
@@ -105,9 +78,7 @@ internal static class KrakenDecoder
 
         if (chunk1Dst > 0)
         {
-            // Sub-chunk 1 normally continues the same output window, so a newLZ sub-chunk 1 may
-            // back-reference sub-chunk 0's bytes; the restart bit instead makes it decode as its own
-            // window at position 0, with its own seed and no back-references.
+            // The second half can refer to the first one, except when it has the mark for a new start.
             st = DecodeSubChunk(
                 src, chunk0Comp, chunk1Comp, outBuf, chunk0Dst, chunk1Dst,
                 lzEnable: (flags & Chunk1NewLzBit) != 0,
@@ -122,11 +93,34 @@ internal static class KrakenDecoder
     }
 
     /// <summary>
-    /// Decodes one sub-chunk into <paramref name="outBuf"/> at <paramref name="dstStart"/>. A sub-chunk
-    /// whose compressed length equals its uncompressed length is a verbatim copy; otherwise it is a
-    /// newLZ sub-chunk when <paramref name="lzEnable"/> is set and a single entropy array when it is not.
-    /// <paramref name="restart"/> selects a fresh output window (own seed, no back-references) instead of
-    /// continuing the block's window.
+    /// Finds out how a packed half is stored when that is not known. The bytes don't tell whether coded
+    /// literals are differences.
+    /// </summary>
+    /// <param name="packed">The packed half.</param>
+    /// <param name="size">Size of the half after unpacking.</param>
+    /// <param name="isFirst">True for the first half of a block.</param>
+    /// <returns>Null when it is not certain.</returns>
+    public static ProsperoHalfKind? FindKind(ReadOnlySpan<byte> packed, int size, bool isFirst)
+    {
+        if (packed.Length == size)
+            return ProsperoHalfKind.Stored;
+
+        // A single array starts with its kind and both sizes.
+        if (packed.Length > 5 && (packed[0] & 0xC0) == 0
+            && (((ulong)packed[0] << 32) | BinaryPrimitives.ReadUInt32BigEndian(packed[1..])) == ((ulong)(packed[0] >> 4) << 36 | (ulong)(size - 1) << 18 | (uint)(packed.Length - 5)))
+            return ProsperoHalfKind.Independent;
+
+        // The literals are the first array, behind the first bytes and the size of the last part. Only a
+        // stored array begins with a small number.
+        int position = isFirst ? SeedSize : 0;
+        if (position + 2 < packed.Length)
+            position += (packed[position] & 0xA0) == 0xA0 ? 2 : 1;
+        return position < packed.Length && packed[position] < 4 ? ProsperoHalfKind.Matches : null;
+    }
+
+    /// <summary>
+    /// Unpacks a half. It is stored when both sizes are the same. Otherwise it has matches (<paramref name="lzEnable"/>), or it is
+    /// a single array. With <paramref name="restart"/> it does not refer to the first half.
     /// </summary>
     private static KrakenDecodeStatus DecodeSubChunk(
         byte[] src, int srcStart, int srcLen, byte[] outBuf, int dstStart, int dstLen,
@@ -144,14 +138,7 @@ internal static class KrakenDecoder
             : DecodeBareEntropyBlock(src, srcStart, srcLen, outBuf, dstStart, dstLen);
     }
 
-    /// <summary>
-    /// Decodes one bare-entropy array: <paramref name="srcLen"/> bytes at <paramref name="srcStart"/>
-    /// are a single <c>Kraken_DecodeBytes</c> array (raw type-0 or Huffman type-2/4) that expands to
-    /// exactly <paramref name="dstLen"/> bytes written at <paramref name="dstStart"/> in
-    /// <paramref name="outBuf"/> — no seed, no excess framing, no LZ table, no back-references. A block
-    /// larger than one 128 KiB chunk is encoded as two such arrays back-to-back (each independent).
-    /// The array must consume its whole source span.
-    /// </summary>
+    /// <summary>Unpacks a half that is only one coded array. The array has to use all bytes.</summary>
     private static KrakenDecodeStatus DecodeBareEntropyBlock(
         byte[] src, int srcStart, int srcLen, byte[] outBuf, int dstStart, int dstLen)
     {
@@ -166,7 +153,7 @@ internal static class KrakenDecoder
         return KrakenDecodeStatus.Success;
     }
 
-    /// <summary>Holds the four decoded streams for one newLZ chunk.</summary>
+    /// <summary>The four arrays of a half with matches.</summary>
     private sealed class LzTable
     {
         public byte[] LitStream = Array.Empty<byte>();
@@ -179,11 +166,7 @@ internal static class KrakenDecoder
         public int LenStreamSize;
     }
 
-    /// <summary>
-    /// Decodes one newLZ chunk covering output range
-    /// [<paramref name="dstStart"/>, dstStart + <paramref name="dstSize"/>) within the shared block
-    /// buffer <paramref name="dst"/>. Matches may reference any earlier byte in <paramref name="dst"/>.
-    /// </summary>
+    /// <summary>Unpacks a half with matches. They can refer to all data in front of them.</summary>
     private static KrakenDecodeStatus DecodeChunk(
         byte[] src, int srcStart, int srcLen, byte[] dst, int dstStart, int dstSize, bool withSeed, int literalMode)
     {
@@ -208,7 +191,7 @@ internal static class KrakenDecoder
     // ===========================================================================================
     private static int ReadLzTable(byte[] src, ref int sp, int srcEnd, byte[] dst, int dstStart, int dstSize, int offset, LzTable lzt)
     {
-        // Seeded chunk: the first 8 output bytes are a raw COPY_64 seed.
+        // The first 8 bytes of the first half are stored.
         if (offset == 0)
         {
             if (srcEnd - sp < SeedSize)
@@ -217,7 +200,7 @@ internal static class KrakenDecoder
             sp += SeedSize;
         }
 
-        // Excess framing: encoded chunks set the post-seed control byte's 0x80 bit.
+        // Behind them is the size of the last part, which has the long lengths.
         bool excessFlag = false;
         int excessCount = 0;
         if (sp < srcEnd && (src[sp] & 0x80) != 0)
@@ -375,7 +358,8 @@ internal static class KrakenDecoder
             {
                 if (!ea.ReadLength(out u32[i])) return false;
             }
-            // The excess seam is allowed to differ; only the main bitstream seam is asserted.
+            if (!Meet(ea, eb))
+                return false;
         }
         else
         {
@@ -391,9 +375,7 @@ internal static class KrakenDecoder
             }
         }
 
-        int aSeam = a.P - ((24 - a.BitPos) >> 3);
-        int bSeam = b.P + ((24 - b.BitPos) >> 3);
-        if (aSeam != bSeam && !excessFlag)
+        if (!Meet(a, b))
             return false;
 
         int u = 0;
@@ -409,6 +391,13 @@ internal static class KrakenDecoder
         }
         return u == u32LenStreamSize;
     }
+
+    /// <summary>
+    /// Both readers of a part have to stop at the same byte. Otherwise the part is damaged or has another
+    /// size.
+    /// </summary>
+    private static bool Meet(in RefBitReader front, in RefBitReader back)
+        => front.P - ((24 - front.BitPos) >> 3) == back.P + ((24 - back.BitPos) >> 3);
 
     private static void CombineScaledOffsets(int[] offs, int count, int scale, byte[] extra)
     {
